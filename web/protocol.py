@@ -111,7 +111,9 @@ def _normalize_api_json_response(request: web.Request, response: web.StreamRespo
     if response.status >= 400:
         payload['success'] = False
     elif 'success' not in payload:
-        payload['success'] = not bool(payload.get('error'))
+        # error 也可能是业务字段（例如日志列表），不能把非空数组当成请求失败。
+        legacy_error = payload.get('error')
+        payload['success'] = not (isinstance(legacy_error, str) and bool(legacy_error))
 
     if payload['success'] is False:
         message = str(payload.get('error') or payload.get('message') or response.reason or '请求失败')

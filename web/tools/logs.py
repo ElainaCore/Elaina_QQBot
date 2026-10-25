@@ -130,6 +130,7 @@ async def handle_recent_logs(request: web.Request):
     lc_rows.sort(key=lambda row: row.get('timestamp', ''))
     fallback_bot = requested or (bot_ids[0] if len(bot_ids) == 1 else '')
     payload = {
+        'success': True,
         'message': _transform_message_rows(msg_rows, fallback_bot),
         'framework': _transform_generic_rows(await _query_recent('framework')),
         'error': _transform_generic_rows(await _query_recent('error')),
