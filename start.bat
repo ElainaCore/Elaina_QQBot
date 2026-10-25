@@ -1004,6 +1004,10 @@ function Get-RequirementFiles {
     $files = @()
     $files += Get-ChildItem -LiteralPath $RootDir -File -ErrorAction SilentlyContinue |
         Where-Object { $_.Name -eq 'requirements.txt' -or $_.Name -like '*_requirements.txt' }
+    # 框架默认只安装根目录依赖；扩展依赖由插件自身声明，显式选择才批量安装。
+    if ($env:ELAINAQQ_INSTALL_EXTENSION_DEPS -ne '1') {
+        return @($files | Sort-Object FullName -Unique)
+    }
     foreach ($directory in @('modules', 'plugins')) {
         $path = Join-Path $RootDir $directory
         if (Test-Path -LiteralPath $path) {

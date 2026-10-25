@@ -334,6 +334,8 @@ collect_requirement_files() {
         REQ_FILES+=("$file")
     done < <(find "$ROOT_DIR" -maxdepth 1 -type f \( -name 'requirements.txt' -o -name '*_requirements.txt' \) -print0 | sort -z)
 
+    # 默认只安装框架依赖，避免未启用扩展的 Pillow 等依赖进入基础环境。
+    [[ "${ELAINAQQ_INSTALL_EXTENSION_DEPS:-0}" == '1' ]] || return 0
     for directory in "$ROOT_DIR/modules" "$ROOT_DIR/plugins"; do
         [[ -d "$directory" ]] || continue
         while IFS= read -r -d '' file; do

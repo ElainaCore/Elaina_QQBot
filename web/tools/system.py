@@ -210,7 +210,7 @@ def _get_request_info() -> dict:
 
 
 def _dependency_info() -> dict:
-    packages = [('aiohttp', 'aiohttp'), ('psutil', 'psutil'), ('PyYAML', 'PyYAML'), ('qrcode', 'qrcode')]
+    packages = [('aiohttp', 'aiohttp'), ('psutil', 'psutil'), ('PyYAML', 'PyYAML')]
     dependencies = []
     for label, package in packages:
         try:

@@ -34,6 +34,18 @@ python main.py
 
 配置文件由 `config/*.example.yaml` 自动生成，字段说明只保留在对应 YAML 中。
 
+### 框架与扩展依赖
+
+框架仅依赖 `aiohttp`、`PyYAML` 和 `psutil`。PIL 对应的 `Pillow`、绘图库及其他插件专用包不属于框架依赖。
+
+`start.bat`、`start.sh` 默认只安装项目根目录的依赖清单，不再递归安装所有插件、模块的依赖。使用扩展时，用框架所在虚拟环境的 Python 安装对应扩展的 `requirements.txt`：
+
+```bash
+python -m pip install -r "plugins/插件目录/requirements.txt"
+```
+
+需要沿用批量安装全部扩展依赖的行为时，在启动前设置环境变量 `ELAINAQQ_INSTALL_EXTENSION_DEPS=1`。已有环境中的包不会自动卸载，以免影响已安装插件；要使用干净的最小环境，请创建新的虚拟环境并只安装根目录的 `requirements.txt`。
+
 ## 接入链路
 
 ```text

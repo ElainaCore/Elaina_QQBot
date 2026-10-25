@@ -21,6 +21,7 @@ from web.tools._plugin_mgr.archives import handle_module_upload as handle_module
 from web.tools._plugin_mgr.archives import handle_upload_plugin as handle_upload_plugin
 from web.tools._plugin_mgr.config_files import handle_read_config as handle_read_config
 from web.tools._plugin_mgr.config_files import handle_save_config as handle_save_config
+from web.tools._plugin_mgr.uninstall import handle_uninstall as handle_uninstall
 from web.tools._plugin_mgr.context import (
     detect_config_format,
     get_mm,

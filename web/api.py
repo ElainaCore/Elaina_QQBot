@@ -14,7 +14,6 @@ from web.tools import (
     config_handler,
     database,
     logs,
-    market,
     messages,
     onebot_conn,
     plugin_mgr,
@@ -101,6 +100,7 @@ def get_routes() -> list:
         web.get('/api/plugins/folders', _(plugin_mgr.handle_get_folders)),
         web.post('/api/plugins/upload', _(plugin_mgr.handle_upload_plugin)),
         web.post('/api/plugins/reload', _(plugin_mgr.handle_reload_plugin)),
+        web.post('/api/plugins/uninstall', _(plugin_mgr.handle_uninstall)),
         web.post('/api/plugins/config-files', _(plugin_mgr.handle_plugin_config_files)),
         web.get('/api/plugins/bots', _(plugin_mgr.handle_get_plugin_bots)),
         web.post('/api/plugins/bots', _(plugin_mgr.handle_set_plugin_bots)),
@@ -142,20 +142,6 @@ def get_routes() -> list:
         web.get('/api/update/environment', _(update.handle_detect_environment)),
         # ── 重启 ──
         web.post('/api/bot/restart', _(system.handle_restart)),
-        # ── 插件市场 ──
-        web.get('/api/market/list', _(market.handle_market_list)),
-        web.get('/api/market/categories', _(market.handle_market_categories)),
-        web.post('/api/market/detail', _(market.handle_market_detail)),
-        web.post('/api/market/refresh', _(market.handle_market_refresh)),
-        web.post('/api/market/preview', _(market.handle_market_preview)),
-        web.post('/api/market/install', _(market.handle_market_install)),
-        web.post('/api/market/uninstall', _(market.handle_market_uninstall)),
-        web.get('/api/market/local', _(market.handle_local_plugins)),
-        web.post('/api/market/local/read', _(market.handle_local_plugin_read)),
-        web.post('/api/market/local/save', _(market.handle_local_plugin_save)),
-        web.get('/api/market/mirror', _(market.handle_market_get_mirror)),
-        web.post('/api/market/mirror', _(market.handle_market_set_mirror)),
-        web.post('/api/market/mirror/test', _(market.handle_market_test_mirror)),
         # ── 自定义页面 (插件侧边栏页面 + 插件自定义路由) ──
         web.get('/api/web-pages', _(handle_get_web_pages)),
         web.get('/api/web-pages/{key}', _(handle_get_web_page_html)),
@@ -188,7 +174,6 @@ def set_context(app_instance, base_dir: str):
     onebot_conn.set_context(app_instance)
     processes.set_context(app_instance)
     qq_versions.set_context(app_instance)
-    market.set_context(app_instance, base_dir)
     update.set_context(app_instance, base_dir)
 
 
