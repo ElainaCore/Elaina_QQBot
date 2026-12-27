@@ -20,7 +20,7 @@ import {
   Unplug,
 } from "lucide-react";
 import { api, type ApiData } from "@/api";
-import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
+import { BotPortrait } from "@/components/bot-portrait";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -62,16 +62,6 @@ function isEmbedded(bot: ApiData) {
 
 function isInjected(bot: ApiData) {
   return bot.channel === "injected" || ["QQ 注入", "QQ 连接"].includes(String(bot.connection_type)) || ["QQ 注入", "QQ 连接"].includes(String(bot.runtime_mode));
-}
-
-function AccountAvatar({ bot }: { bot: ApiData }) {
-  const label = String(bot.name || bot.nickname || bot.qq || bot.bot_qq || "Q");
-  return (
-    <Avatar size={48}>
-      {bot.avatar ? <AvatarImage src={String(bot.avatar)} alt={label} /> : null}
-      <AvatarFallback className="bg-primary/10 text-primary">{label.slice(0, 1).toUpperCase()}</AvatarFallback>
-    </Avatar>
-  );
 }
 
 function AccessMethod({ icon: MethodIcon, title, detail, onClick }: { icon: Icon; title: string; detail: string; onClick: () => void }) {
@@ -396,17 +386,39 @@ export function AccessCenterPage() {
   const externalProcesses = processes.filter((item) => !item.managed);
   const embeddedBots = bots.filter(isEmbedded);
   const displayBots = view === "embedded" ? embeddedBots : bots;
+  const views: { id: AccessView; label: string; icon: Icon; count?: number }[] = [
+    { id: "accounts", label: "QQ 账号", icon: Bot, count: bots.length },
+    { id: "onebot", label: "OneBot 接入", icon: Network },
+    { id: "qlinux", label: "QLinux 协议端", icon: Monitor },
+    { id: "injected", label: "注入 QQ", icon: MonitorSmartphone, count: externalProcesses.length },
+    { id: "embedded", label: "内置 QQ", icon: Bot, count: embeddedBots.length },
+  ];
+  const changeView = (id: AccessView) => {
+    if (id === "accounts") setInlineEditorOpen(false);
+    setView(id);
+  };
+  const canAdd = (view === "accounts" || (view === "embedded" && !inlineEditorOpen)) && !loading && displayBots.length > 0;
 
   return (
     <section className="space-y-6">
-      <div className="w-full overflow-x-auto pb-1">
-        <div className="console-tabs inline-flex h-10 min-w-max items-center rounded-lg border border-border/70 bg-muted/40 p-1">
-          <button type="button" onClick={() => { setInlineEditorOpen(false); setView("accounts"); }} className={cn("flex h-8 items-center gap-2 rounded-md px-3 text-xs font-medium transition-colors", view === "accounts" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground")}><Bot className="size-3.5" />QQ 账号 <span className="tabular-nums">{bots.length}</span></button>
-          <button type="button" onClick={() => setView("onebot")} className={cn("flex h-8 items-center gap-2 rounded-md px-3 text-xs font-medium transition-colors", view === "onebot" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground")}><Network className="size-3.5" />OneBot 接入</button>
-          <button type="button" onClick={() => setView("qlinux")} className={cn("flex h-8 items-center gap-2 rounded-md px-3 text-xs font-medium transition-colors", view === "qlinux" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground")}><Monitor className="size-3.5" />QLinux 协议端</button>
-          <button type="button" onClick={() => setView("injected")} className={cn("flex h-8 items-center gap-2 rounded-md px-3 text-xs font-medium transition-colors", view === "injected" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground")}><MonitorSmartphone className="size-3.5" />注入 QQ <span className="tabular-nums">{externalProcesses.length}</span></button>
-          <button type="button" onClick={() => setView("embedded")} className={cn("flex h-8 items-center gap-2 rounded-md px-3 text-xs font-medium transition-colors", view === "embedded" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground")}><Bot className="size-3.5" />内置 QQ <span className="tabular-nums">{embeddedBots.length}</span></button>
+      <div className="access-controls">
+        <div className="console-tabs" role="group" aria-label="接入分类">
+          {views.map(({ id, label, icon: Icon, count }) => (
+            <button type="button" key={id} aria-pressed={view === id} onClick={() => changeView(id)}>
+              <Icon className="size-4" />{label}
+              {count != null && <span className="tabular-nums">{count}</span>}
+            </button>
+          ))}
         </div>
+        <select className="access-select" aria-label="接入分类" value={view}
+          onChange={event => changeView(event.target.value as AccessView)}>
+          {views.map(({ id, label, count }) => (
+            <option key={id} value={id}>{label}{count != null ? " (" + count + ")" : ""}</option>
+          ))}
+        </select>
+        {canAdd && <Button size="sm" onClick={openAdd}>
+          <Plus className="size-3.5" />{view === "embedded" ? "添加内置 QQ" : "添加接入"}
+        </Button>}
       </div>
 
       {loadError && <div className="rounded-lg border border-destructive/30 bg-destructive/5 px-4 py-3 text-sm text-destructive">{loadError}</div>}
@@ -416,7 +428,6 @@ export function AccessCenterPage() {
       ) : (
         <>
           {view === "embedded" && inlineEditorOpen && !loading && <EmbeddedAccountForm form={form} compatible={compatible} busy={busy} windows={windows} onChange={(field, value) => setForm((current) => ({ ...current, [field]: value }))} onSubmit={() => void createEmbedded()} onCancel={() => setInlineEditorOpen(false)} />}
-          {(view !== "embedded" || !inlineEditorOpen) && !loading && displayBots.length > 0 && <div className="flex justify-end"><Button size="sm" onClick={openAdd}><Plus className="size-3.5" />{view === "embedded" ? "添加内置 QQ" : "添加接入"}</Button></div>}
           {loading ? <div className="flex items-center justify-center gap-2 py-16 text-sm text-muted-foreground"><Loader2 className="size-4 animate-spin" />加载账号</div> : displayBots.length ? (
             <div className="account-grid grid gap-4 lg:grid-cols-2">
               {displayBots.map((bot, index) => {
@@ -430,7 +441,7 @@ export function AccessCenterPage() {
                   <Card key={[bot.channel, botId || bot.bot_qq || index, bot.pid].join("-")} className="account-card overflow-hidden">
                     <CardContent className="p-5 pt-6 sm:p-6">
                       <div className="flex min-h-12 items-center justify-between gap-3">
-                        <div className="flex min-w-0 items-center gap-3"><AccountAvatar bot={bot} /><div className="min-w-0"><h3 className="truncate text-sm font-semibold">{bot.name || bot.nickname || bot.qq || bot.bot_qq || botId}</h3><p className="mt-1 truncate text-xs text-muted-foreground">QQ {bot.qq || bot.bot_qq || "等待登录"}</p></div></div>
+                        <div className="flex min-w-0 items-center gap-3"><BotPortrait bot={bot} size={46} /><div className="min-w-0"><h3 className="truncate text-sm font-semibold">{bot.name || bot.nickname || bot.qq || bot.bot_qq || botId}</h3><p className="mt-1 truncate text-xs text-muted-foreground">QQ {bot.qq || bot.bot_qq || "等待登录"}</p></div></div>
                         <Badge className="shrink-0" variant={online ? "success" : running ? "warning" : "secondary"}>{statusText(bot)}</Badge>
                       </div>
                       <div className="account-facts mt-4 grid grid-cols-2 gap-2 text-xs"><div className="rounded-md bg-muted/60 p-2.5"><span className="text-muted-foreground">接入方式</span><p className="mt-1 truncate font-medium">{bot.connection_type || bot.runtime_mode || (embedded ? "内置 QQ" : "OneBot")}</p></div><div className="rounded-md bg-muted/60 p-2.5"><span className="text-muted-foreground">运行信息</span><p className="mt-1 truncate font-medium">{bot.pid ? `PID ${bot.pid}` : bot.connected ? "连接正常" : "未连接"}</p></div></div>

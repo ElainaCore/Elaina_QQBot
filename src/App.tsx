@@ -1,13 +1,13 @@
 import {
   Fragment,
+  Suspense,
   useCallback,
   useEffect,
   useState,
+  useLayoutEffect,
   type ComponentType,
-  type FormEvent,
 } from "react";
 import {
-  ArrowRight,
   Bot,
   Boxes,
   Check,
@@ -15,27 +15,22 @@ import {
   ChevronRight,
   Database,
   Download,
-  Eye,
-  EyeOff,
   FileSliders,
-  KeyRound,
   LayoutDashboard,
   Loader2,
   LogOut,
   Menu,
-  Monitor,
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
   MessageSquare,
   Palette,
   PlugZap,
-  RefreshCw,
+  PanelsTopLeft,
+  Cable,
   RotateCw,
-  Sparkles,
   Sun,
   Terminal,
-  X,
 } from "lucide-react";
 import * as Popover from "@radix-ui/react-popover";
 import { Button } from "@/components/ui/button";
@@ -43,10 +38,15 @@ import { useAppDialog } from "@/components/ui/app-dialog";
 import { cn } from "@/lib/utils";
 import { api, type ApiData } from "@/api";
 import { applyColorTheme, COLOR_THEMES, storedColorTheme, type ColorThemeName } from "@/theme-colors";
+import { Login, type Appearance } from "@/features/login";
+import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
+import { BotPortrait } from "@/components/bot-portrait";
+import { botValue, botName, isOnline } from "@/lib/bots";
 import { OverviewPage } from "@/pages";
-import { AccessCenterPage } from "@/access-page";
-import { LogsPage } from "@/features/admin-pages";
+import { Busy } from "@/features/shared";
 import {
+  AccessCenterPage,
+  LogsPage,
   ConfigPage,
   DatabasePage,
   ExtensionsPage,
@@ -66,19 +66,6 @@ export type Page =
   | "extensions"
   | "logs";
 type Icon = ComponentType<{ className?: string }>;
-
-function botValue(bot: ApiData) {
-  return String(bot.bot_qq || bot.qq || bot.uin || bot.bot_id || "");
-}
-
-function botName(bot: ApiData) {
-  return String(bot.name || bot.nickname || bot.qq || bot.bot_qq || bot.bot_id || "未知机器人");
-}
-
-function botAvatar(bot: ApiData) {
-  const value = botValue(bot);
-  return String(bot.avatar || (value && /^\d+$/.test(value) ? "https://q1.qlogo.cn/g?b=qq&nk=" + encodeURIComponent(value) + "&s=100" : ""));
-}
 
 const navigation: Array<{
   id: Page;
@@ -120,7 +107,7 @@ const navigation: Array<{
     id: "extensions",
     label: "扩展页面",
     detail: "插件提供的面板页面",
-    icon: PlugZap,
+    icon: PanelsTopLeft,
   },
   {
     id: "database",
@@ -179,95 +166,6 @@ export function Logo({ className }: { className?: string }) {
   );
 }
 
-function Login({ onAuthed }: { onAuthed: () => void }) {
-  const [password, setPassword] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const [passwordVisible, setPasswordVisible] = useState(false);
-  const [appearanceMode, setAppearanceMode] = useState<"auto" | "light" | "dark">(() => {
-    const saved = window.localStorage.getItem("elaina_appearance_mode");
-    return saved === "light" || saved === "dark" ? saved : "auto";
-  });
-  useEffect(() => {
-    const media = window.matchMedia("(prefers-color-scheme: dark)");
-    const applyAppearance = () => {
-      const dark = appearanceMode === "dark" || (appearanceMode === "auto" && media.matches);
-      document.documentElement.classList.toggle("dark", dark);
-      document.documentElement.classList.toggle("light", !dark);
-    };
-    applyAppearance();
-    media.addEventListener("change", applyAppearance);
-    return () => media.removeEventListener("change", applyAppearance);
-  }, [appearanceMode]);
-
-  const chooseAppearance = (mode: "auto" | "light" | "dark") => {
-    setAppearanceMode(mode);
-    window.localStorage.setItem("elaina_appearance_mode", mode);
-  };
-
-  const submit = async (event: FormEvent) => {
-    event.preventDefault();
-    setBusy(true);
-    setError("");
-    try {
-      await api("/api/auth/login", {
-        method: "POST",
-        body: JSON.stringify({ password }),
-      });
-      onAuthed();
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "登录失败");
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <main className="login-page">
-      <div className="pattern-layer pattern-layer-left" aria-hidden="true" />
-      <div className="pattern-layer pattern-layer-right" aria-hidden="true" />
-      <div className="appearance-switch" role="group" aria-label="外观模式">
-        <button type="button" className={cn(appearanceMode === "auto" && "is-active")} onClick={() => chooseAppearance("auto")} title="跟随系统" aria-label="跟随系统">
-          <Monitor className="size-4" />
-        </button>
-        <button type="button" className={cn(appearanceMode === "light" && "is-active")} onClick={() => chooseAppearance("light")} title="浅色模式" aria-label="浅色模式">
-          <Sun className="size-4" />
-        </button>
-        <button type="button" className={cn(appearanceMode === "dark" && "is-active")} onClick={() => chooseAppearance("dark")} title="深色模式" aria-label="深色模式">
-          <Moon className="size-4" />
-        </button>
-      </div>
-      <section className="login-shell" aria-labelledby="login-title">
-        <div className="brand-block">
-          <div className="brand-mark"><img src="/web/favicon.png" alt="" /></div>
-          <div className="brand-title-row"><h1 id="login-title">ElainaBot</h1></div>
-          <p>QQ 机器人框架 · 安全登录</p>
-        </div>
-        <form className="login-form" onSubmit={submit}>
-          <label className="sr-only" htmlFor="admin-password">管理员密码</label>
-          <div className="password-field">
-            <KeyRound className="field-icon" aria-hidden="true" />
-            <input id="admin-password" autoFocus type={passwordVisible ? "text" : "password"} value={password} onChange={(event) => setPassword(event.target.value)} placeholder="输入管理员密码" autoComplete="current-password" />
-            <button type="button" className="visibility-button" onClick={() => setPasswordVisible((visible) => !visible)} title={passwordVisible ? "隐藏密码" : "显示密码"} aria-label={passwordVisible ? "隐藏密码" : "显示密码"}>
-              {passwordVisible ? <EyeOff className="size-4" /> : <Eye className="size-4" />}
-            </button>
-          </div>
-          {error && <p className="login-error" role="alert">{error}</p>}
-          <button className="login-button" type="submit" disabled={!password || busy}>
-            <span>{busy ? "正在验证..." : "进入控制台"}</span>
-            {busy ? <span className="loading-ring" aria-hidden="true" /> : <ArrowRight className="size-4" aria-hidden="true" />}
-          </button>
-        </form>
-        <p className="copyright">© {new Date().getFullYear()} Elaina Core. All rights reserved.</p>
-      </section>
-      <div className="help-wrap">
-        <div id="login-help" className="help-panel" role="tooltip">请在项目目录的 <code>/config/settings.yaml</code> 中修改 <code>web.admin_password</code>，然后重启框架。</div>
-        <button className="help-trigger" type="button" aria-describedby="login-help"><Sparkles className="size-4" /><span>登录遇到问题？</span></button>
-      </div>
-    </main>
-  );
-}
-
 function Sidebar({
   page,
   navigate,
@@ -290,126 +188,98 @@ function Sidebar({
   const [extensionPickerOpen, setExtensionPickerOpen] = useState(false);
 
   return (
-    <aside
-      data-collapsed={collapsed ? "true" : "false"}
-      className={cn(
-        "panel-sidebar flex h-full shrink-0 flex-col overflow-hidden bg-sidebar text-sidebar-foreground transition-[width] duration-200",
-        collapsed ? "w-[72px]" : "w-[248px]",
-      )}
-    >
-      <div className={cn("flex h-16 shrink-0 items-center gap-3 px-4", collapsed && "justify-center px-2")}>
-        <Logo />
-        {!collapsed && <div className="min-w-0">
-          <div className="text-sm font-bold tracking-tight">ElainaBot</div>
-          <div className="text-xs text-muted-foreground">QQ 机器人框架</div>
-        </div>}
+    <aside data-collapsed={collapsed} className="panel-sidebar">
+      <div className="sidebar-brand">
+        <Logo className="brand-logo" />
+        {!collapsed && <strong>ElainaBot</strong>}
       </div>
-      <nav aria-label="主导航" className="flex-1 space-y-1 overflow-y-auto px-3 py-3">
+      <nav aria-label="主导航">
         {navigation.map(({ id, label, detail, icon: NavIcon }) => (
           <Fragment key={id}>
-          {!collapsed && ["overview", "plugins", "database"].includes(id) && <div className="nav-caption">{id === "overview" ? "运行管理" : id === "plugins" ? "扩展能力" : "系统维护"}</div>}
-          <div
-            key={id}
-            className={cn(
-              "panel-nav-item group relative flex w-full items-stretch rounded-lg text-sm transition-colors",
-              page === id
-                ? "bg-sidebar-accent text-sidebar-accent-foreground"
-                : "text-muted-foreground hover:bg-sidebar-accent/50 hover:text-foreground",
+            {["overview", "plugins", "database"].includes(id) && (
+              <div className="nav-caption">
+                {id === "overview" ? "运行管理" : id === "plugins" ? "插件与扩展" : "系统维护"}
+              </div>
             )}
-          >
-            <button
-              type="button"
-              aria-current={page === id ? "page" : undefined}
-              title={collapsed ? label : detail}
-              onClick={() => {
-                navigate(id);
-                close?.();
-              }}
-              className={cn(
-                "flex min-w-0 flex-1 items-center py-2.5 text-left",
-                collapsed && "justify-center px-0",
+            <div className={cn("panel-nav-item", page === id && "is-active")}>
+              <button
+                type="button"
+                aria-current={page === id ? "page" : undefined}
+                aria-label={label}
+                title={collapsed ? label : detail}
+                onClick={() => { navigate(id); close?.(); }}
+              >
+                <NavIcon className="size-[18px]" />
+                {!collapsed && label}
+              </button>
+              {id === "extensions" && !collapsed && (
+                <Popover.Root open={extensionPickerOpen} onOpenChange={setExtensionPickerOpen}>
+                  <Popover.Trigger asChild>
+                    <button
+                      type="button"
+                      className="mr-2 grid size-8 shrink-0 self-center place-items-center rounded-md text-muted-foreground transition-colors hover:bg-background/80 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
+                      aria-label="选择扩展页面"
+                      title="选择扩展页面"
+                    >
+                      <ChevronRight className="size-4" />
+                    </button>
+                  </Popover.Trigger>
+                  <Popover.Portal>
+                    <Popover.Content
+                      side={close ? "bottom" : "right"}
+                      align={close ? "end" : "start"}
+                      sideOffset={8}
+                      collisionPadding={12}
+                      className="z-[70] w-60 max-w-[var(--radix-popover-content-available-width)] rounded-lg border border-border bg-popover p-2 text-popover-foreground shadow-lg outline-none"
+                    >
+                      <div className="px-2 pb-2 pt-1 text-xs font-medium text-muted-foreground">选择扩展页面</div>
+                      <div className="max-h-72 space-y-1 overflow-y-auto">
+                        {extensionLoading ? (
+                          <div className="flex items-center gap-2 px-2 py-2 text-xs text-muted-foreground">
+                            <Loader2 className="size-3.5 animate-spin" />
+                            正在读取扩展…
+                          </div>
+                        ) : extensionPages.length ? (
+                          extensionPages.map((extension, index) => {
+                            const key = String(extension.key || index);
+                            const extensionLabel = String(extension.label || extension.title || extension.name || extension.key);
+                            const active = key === selectedExtension;
+                            return (
+                              <button
+                                key={key}
+                                type="button"
+                                onClick={() => {
+                                  onSelectExtension(key);
+                                  setExtensionPickerOpen(false);
+                                }}
+                                className={cn(
+                                  "flex w-full min-w-0 items-center gap-2 rounded-md px-2 py-2 text-left text-sm transition-colors hover:bg-accent hover:text-accent-foreground",
+                                  active && "bg-accent text-accent-foreground",
+                                )}
+                              >
+                                <span className="min-w-0 flex-1 truncate">{extensionLabel}</span>
+                                {active && <Check className="size-4 shrink-0 text-primary" />}
+                              </button>
+                            );
+                          })
+                        ) : (
+                          <div className="px-2 py-2 text-xs text-muted-foreground">暂无扩展页面</div>
+                        )}
+                      </div>
+                    </Popover.Content>
+                  </Popover.Portal>
+                </Popover.Root>
               )}
-            >
-              <span className={cn("grid shrink-0 place-items-center", collapsed ? "w-full" : "w-12")}>
-                <NavIcon
-                  className={cn("size-4", page === id && "text-primary")}
-                />
-              </span>
-              {!collapsed && <span className="flex min-w-0 flex-1 flex-col">
-                <span className="leading-tight">{label}</span>
-                <span className="truncate text-xs text-muted-foreground">
-                  {detail}
-                </span>
-              </span>}
-            </button>
-            {id === "extensions" && !collapsed && (
-              <Popover.Root open={extensionPickerOpen} onOpenChange={setExtensionPickerOpen}>
-                <Popover.Trigger asChild>
-                  <button
-                    type="button"
-                    className="mr-2 grid size-8 shrink-0 self-center place-items-center rounded-md text-muted-foreground transition-colors hover:bg-background/80 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
-                    aria-label="选择扩展页面"
-                    title="选择扩展页面"
-                  >
-                    <ChevronRight className="size-4" />
-                  </button>
-                </Popover.Trigger>
-                <Popover.Portal>
-                  <Popover.Content
-                    side="right"
-                    align="start"
-                    sideOffset={8}
-                    collisionPadding={12}
-                    className="z-[70] w-60 max-w-[var(--radix-popover-content-available-width)] rounded-lg border border-border bg-popover p-2 text-popover-foreground shadow-lg outline-none"
-                  >
-                    <div className="px-2 pb-2 pt-1 text-xs font-medium text-muted-foreground">选择扩展页面</div>
-                    <div className="max-h-72 space-y-1 overflow-y-auto">
-                      {extensionLoading ? (
-                        <div className="flex items-center gap-2 px-2 py-2 text-xs text-muted-foreground">
-                          <Loader2 className="size-3.5 animate-spin" />
-                          正在读取扩展…
-                        </div>
-                      ) : extensionPages.length ? (
-                        extensionPages.map((extension, index) => {
-                          const key = String(extension.key || index);
-                          const extensionLabel = String(extension.label || extension.title || extension.name || extension.key);
-                          const active = key === selectedExtension;
-                          return (
-                            <button
-                              key={key}
-                              type="button"
-                              onClick={() => {
-                                onSelectExtension(key);
-                                setExtensionPickerOpen(false);
-                              }}
-                              className={cn(
-                                "flex w-full min-w-0 items-center gap-2 rounded-md px-2 py-2 text-left text-sm transition-colors hover:bg-accent hover:text-accent-foreground",
-                                active && "bg-accent text-accent-foreground",
-                              )}
-                            >
-                              <span className="min-w-0 flex-1 truncate">{extensionLabel}</span>
-                              {active && <Check className="size-4 shrink-0 text-primary" />}
-                            </button>
-                          );
-                        })
-                      ) : (
-                        <div className="px-2 py-2 text-xs text-muted-foreground">暂无扩展页面</div>
-                      )}
-                    </div>
-                  </Popover.Content>
-                </Popover.Portal>
-              </Popover.Root>
-            )}
-            {page === id && (
-              <span className="pointer-events-none absolute left-0 top-1/2 h-5 w-0.5 -translate-y-1/2 rounded-full bg-primary" />
-            )}
-          </div>
+            </div>
           </Fragment>
         ))}
       </nav>
-      {!collapsed && <div className="border-t border-sidebar-border px-4 py-4 text-xs text-muted-foreground">
-        © {new Date().getFullYear()} Elaina Core
-      </div>}
+      {!collapsed && (
+        <div className="sidebar-footer">
+          <Cable className="size-4" /> OneBot v11
+          <span>© Elaina Core</span>
+        </div>
+      )}
     </aside>
   );
 }
@@ -428,21 +298,21 @@ function BotSelector({
   const [open, setOpen] = useState(false);
   const selected = bots.find((bot) => botValue(bot) === value);
   const label = selected ? botName(selected) : bots.length ? "全部机器人" : "暂无机器人";
-  const avatar = selected ? botAvatar(selected) : "";
+
 
   return (
     <Popover.Root open={open} onOpenChange={setOpen}>
       <Popover.Trigger asChild>
         <button
           type="button"
-          className="flex h-9 min-w-0 max-w-[138px] items-center gap-2 rounded-md border border-border/70 bg-background px-2.5 text-left text-sm transition-colors hover:bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/40 min-[480px]:max-w-[180px] lg:max-w-[220px]"
+          className="bot-selector"
           aria-label="选择机器人"
           title="选择机器人"
         >
           {loading ? (
             <Loader2 className="size-4 shrink-0 animate-spin text-muted-foreground" />
-          ) : avatar ? (
-            <img src={avatar} alt="" className="media-outline size-6 shrink-0 rounded-full object-cover" loading="lazy" />
+          ) : selected ? (
+            <BotPortrait bot={selected} size={24} />
           ) : (
             <span className="grid size-6 shrink-0 place-items-center rounded-full bg-primary/10 text-primary"><Bot className="size-3.5" /></span>
           )}
@@ -464,12 +334,11 @@ function BotSelector({
             {bots.map((bot, index) => {
               const id = botValue(bot);
               const active = id === value || (bots.length === 1 && !value);
-              const image = botAvatar(bot);
               return (
                 <button key={id || index} type="button" disabled={!id} onClick={() => { onChange(id); setOpen(false); }} className={cn("flex w-full min-w-0 items-center gap-2 rounded-md px-2 py-2 text-left text-sm transition-colors hover:bg-accent disabled:opacity-50", active && "bg-accent")}>
-                  {image ? <img src={image} alt="" className="media-outline size-8 shrink-0 rounded-full object-cover" loading="lazy" /> : <span className="grid size-8 shrink-0 place-items-center rounded-full bg-muted text-xs font-semibold">{botName(bot).charAt(0)}</span>}
+                  <BotPortrait bot={bot} size={32} />
                   <span className="min-w-0 flex-1"><span className="block truncate font-medium">{botName(bot)}</span><span className="block truncate text-xs text-muted-foreground">{id || "等待登录"}</span></span>
-                  <span className={cn("size-2 shrink-0 rounded-full", bot.connected || bot.status === "online" ? "bg-emerald-500" : "bg-muted-foreground/35")} />
+                  <span className={cn("size-2 shrink-0 rounded-full", isOnline(bot) ? "bg-emerald-500" : "bg-muted-foreground/35")} />
                   {active && <Check className="size-4 shrink-0 text-primary" />}
                 </button>
               );
@@ -493,7 +362,7 @@ function ThemeColorPicker({ value, onChange }: { value: ColorThemeName; onChange
           <div className="px-2 pb-2 pt-1 text-xs font-medium text-muted-foreground">主题颜色</div>
           <div className="grid max-h-[min(360px,70dvh)] grid-cols-2 gap-1 overflow-y-auto overscroll-contain">
             {(Object.entries(COLOR_THEMES) as Array<[ColorThemeName, (typeof COLOR_THEMES)[ColorThemeName]]>).map(([key, theme]) => (
-              <button key={key} type="button" onClick={() => onChange(key)} className={cn("flex min-w-0 items-center gap-2 rounded-md px-2.5 py-2 text-left text-xs transition-colors hover:bg-accent", value === key && "bg-accent font-semibold text-primary")}>
+              <button key={key} type="button" aria-pressed={value === key} onClick={() => onChange(key)} className={cn("flex min-w-0 items-center gap-2 rounded-md px-2.5 py-2 text-left text-xs transition-colors hover:bg-accent", value === key && "bg-accent font-semibold text-primary")}>
                 <span className="size-3.5 shrink-0 rounded-full border border-black/10" style={{ background: theme.accent }} />
                 <span className="min-w-0 flex-1 truncate">{theme.name}</span>
                 {value === key && <Check className="size-3.5 shrink-0" />}
@@ -510,26 +379,22 @@ function Shell({
   page,
   navigate,
   logout,
+  dark,
+  onMode,
 }: {
   page: Page;
   navigate: (next: Page) => void;
   logout: () => void;
+  dark: boolean;
+  onMode: (mode: Appearance) => void;
 }) {
   const [mobileOpen, setMobileOpen] = useState(false);
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const [reloadKey, setReloadKey] = useState(0);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(() => localStorage.getItem("elaina_sidebar") === "collapsed");
+  const [botsError, setBotsError] = useState("");
   const [bots, setBots] = useState<ApiData[]>([]);
   const [botsLoading, setBotsLoading] = useState(true);
   const [selectedBot, setSelectedBot] = useState(() => window.localStorage.getItem("elainaqq_bot") || "");
   const [colorTheme, setColorTheme] = useState<ColorThemeName>(storedColorTheme);
-  const [appearanceMode, setAppearanceMode] = useState<"auto" | "light" | "dark">(() => {
-    const saved = window.localStorage.getItem("elaina_appearance_mode");
-    return saved === "light" || saved === "dark" ? saved : "auto";
-  });
-  const [resolvedDark, setResolvedDark] = useState(() =>
-    window.localStorage.getItem("elaina_appearance_mode") === "dark" ||
-    (window.localStorage.getItem("elaina_appearance_mode") !== "light" && window.matchMedia("(prefers-color-scheme: dark)").matches),
-  );
   const [extensionPages, setExtensionPages] = useState<ApiData[]>([]);
   const [selectedExtension, setSelectedExtension] = useState(() => window.localStorage.getItem("elaina_extension_page") || "");
   const [extensionLoading, setExtensionLoading] = useState(true);
@@ -543,6 +408,7 @@ function Shell({
       const data = await api<ApiData>("/api/bots");
       const nextBots = Array.isArray(data.bots) ? data.bots : [];
       setBots(nextBots);
+      setBotsError("");
       setSelectedBot((currentValue) => {
         if (currentValue && nextBots.some((bot) => botValue(bot) === currentValue)) return currentValue;
         const renamed = nextBots.find((bot) => String(bot.bot_id || "") === currentValue);
@@ -551,8 +417,8 @@ function Shell({
         else window.localStorage.removeItem("elainaqq_bot");
         return nextValue;
       });
-    } catch {
-      // Individual pages surface API failures; keep the last successful topbar list.
+    } catch (cause) {
+      setBotsError(cause instanceof Error ? cause.message : "账号状态获取失败");
     } finally {
       if (showLoading) setBotsLoading(false);
     }
@@ -565,7 +431,6 @@ function Shell({
   const selectColorTheme = (value: ColorThemeName) => {
     setColorTheme(value);
     window.localStorage.setItem("elainaqq_theme", value);
-    applyColorTheme(value);
   };
   const restart = async () => {
     if (!await dialog.confirm({ title: "重启框架", description: "重启 ElainaBot？Web 面板会短暂断开。", confirmLabel: "重启", destructive: true })) return;
@@ -579,17 +444,11 @@ function Shell({
     applyColorTheme(colorTheme);
   }, [colorTheme]);
   useEffect(() => {
-    const media = window.matchMedia("(prefers-color-scheme: dark)");
-    const apply = () => {
-      const dark = appearanceMode === "dark" || (appearanceMode === "auto" && media.matches);
-      document.documentElement.classList.toggle("dark", dark);
-      document.documentElement.classList.toggle("light", !dark);
-      setResolvedDark(dark);
-    };
-    apply();
-    media.addEventListener("change", apply);
-    return () => media.removeEventListener("change", apply);
-  }, [appearanceMode]);
+    const desktop = window.matchMedia("(min-width: 1024px)");
+    const close = () => { if (desktop.matches) setMobileOpen(false); };
+    desktop.addEventListener("change", close);
+    return () => desktop.removeEventListener("change", close);
+  }, []);
   useEffect(() => {
     void loadBots();
     const timer = window.setInterval(() => {
@@ -622,166 +481,108 @@ function Shell({
         if (active) setExtensionLoading(false);
       });
     return () => { active = false; };
-  }, [reloadKey]);
+  }, []);
   const selectExtension = (key: string) => {
     setSelectedExtension(key);
     if (key) window.localStorage.setItem("elaina_extension_page", key);
     navigate("extensions");
     setMobileOpen(false);
   };
+  const sidebarProps = {
+    page, navigate, extensionPages, selectedExtension, extensionLoading, onSelectExtension: selectExtension,
+  };
+  const overview = (
+    <OverviewPage navigate={navigate} selectedBot={selectedBot} selectBot={selectBot} bots={bots} botsLoading={botsLoading} botsError={botsError}
+      onRefreshBots={() => loadBots(false)} />
+  );
   const content =
     page === "overview" ? (
-      <OverviewPage key={reloadKey} navigate={navigate} />
+      overview
     ) : page === "access" ? (
-      <AccessCenterPage key={reloadKey} />
+      <AccessCenterPage />
     ) : page === "messages" ? (
       <MessagesPage
-        key={reloadKey}
         bots={bots}
         selectedBot={selectedBot}
         botsLoading={botsLoading}
-        onSelectBot={selectBot}
         onRefreshBots={() => void loadBots()}
       />
     ) : page === "plugins" ? (
-      <PluginsPage key={reloadKey} />
+      <PluginsPage />
     ) : page === "config" ? (
-      <ConfigPage key={reloadKey} />
+      <ConfigPage />
     ) : page === "database" ? (
-      <DatabasePage key={reloadKey} />
+      <DatabasePage />
     ) : page === "update" ? (
-      <UpdatePage key={reloadKey} />
+      <UpdatePage />
     ) : page === "extensions" ? (
-      <ExtensionsPage key={reloadKey} pages={extensionPages} selectedKey={selectedExtension} loading={extensionLoading} notice={extensionNotice} />
+      <ExtensionsPage pages={extensionPages} selectedKey={selectedExtension} loading={extensionLoading} notice={extensionNotice} />
     ) : page === "logs" ? (
-      <LogsPage key={reloadKey} />
+      <LogsPage />
     ) : (
-      <OverviewPage key={reloadKey} navigate={navigate} />
+      overview
     );
 
   return (
-    <div className="panel-shell flex h-[100dvh] w-full max-w-full overflow-hidden bg-sidebar text-foreground">
+    <div className="panel-shell">
       <div className="hidden lg:block">
-        <Sidebar page={page} navigate={navigate} collapsed={sidebarCollapsed} extensionPages={extensionPages} selectedExtension={selectedExtension} extensionLoading={extensionLoading} onSelectExtension={selectExtension} />
+        <Sidebar {...sidebarProps} collapsed={sidebarCollapsed} />
       </div>
-      {mobileOpen && (
-        <div className="fixed inset-0 z-40 lg:hidden">
-          <button
-            className="absolute inset-0 bg-black/20"
-            aria-label="关闭导航"
-            onClick={() => setMobileOpen(false)}
-          />
-          <div className="relative h-full w-[min(88vw,248px)] max-w-full">
-            <Sidebar
-              page={page}
-              navigate={navigate}
-              collapsed={false}
-              close={() => setMobileOpen(false)}
-              extensionPages={extensionPages}
-              selectedExtension={selectedExtension}
-              extensionLoading={extensionLoading}
-              onSelectExtension={selectExtension}
-            />
-            <Button
-              variant="ghost"
-              size="icon"
-              className="absolute right-2 top-3"
-              onClick={() => setMobileOpen(false)}
-              aria-label="关闭导航"
-            >
-              <X className="size-4" />
-            </Button>
-          </div>
-        </div>
-      )}
-      <div className="flex min-w-0 flex-1 flex-col overflow-hidden bg-background shadow-[0_0_18px_-6px_rgb(0_0_0/0.14)] lg:rounded-tl-2xl">
-        <header className="panel-topbar flex h-16 min-w-0 shrink-0 items-center justify-between gap-1.5 border-b border-border/60 bg-background/90 px-1.5 backdrop-blur min-[360px]:px-2 sm:px-4 lg:px-6">
-          <div className="flex min-w-0 flex-1 items-center gap-1.5 sm:gap-3">
-            <Button
-              variant="ghost"
-              size="icon"
-              className="lg:hidden"
-              onClick={() => setMobileOpen(true)}
-              aria-label="打开导航"
-            >
+      <Sheet open={mobileOpen} onOpenChange={setMobileOpen}>
+        <SheetContent side="left" aria-describedby={undefined} className="mobile-nav">
+          <SheetTitle className="sr-only">主导航</SheetTitle>
+          <Sidebar {...sidebarProps} close={() => setMobileOpen(false)} />
+        </SheetContent>
+      </Sheet>
+      <div className="panel-body">
+        <header className="panel-topbar">
+          <div className="topbar-start">
+            <Button variant="ghost" size="icon" className="lg:hidden" aria-label="打开导航" onClick={() => setMobileOpen(true)}>
               <Menu className="size-5" />
             </Button>
-            <Button
-              variant="ghost"
-              size="icon"
-              className="hidden lg:inline-flex"
-              onClick={() => setSidebarCollapsed((value) => !value)}
-              aria-label={sidebarCollapsed ? "展开导航" : "收起导航"}
-              title={sidebarCollapsed ? "展开导航" : "收起导航"}
-            >
-              {sidebarCollapsed ? <PanelLeftOpen className="size-4" /> : <PanelLeftClose className="size-4" />}
-            </Button>
-            <div className="console-breadcrumb hidden min-w-0 md:flex"><span>控制台</span><ChevronRight className="size-3" /><span>{current.label}</span></div>
-            <BotSelector bots={bots} value={selectedBot} loading={botsLoading} onChange={selectBot} />
-          </div>
-          <div className="flex shrink-0 items-center gap-0.5 sm:gap-1.5">
-            <span className="mr-1 hidden items-center gap-1.5 text-xs text-muted-foreground sm:flex">
-              <span className="size-2 rounded-full bg-emerald-500" />
-              已连接
-            </span>
-            <Button
-              className="hidden sm:inline-flex"
-              variant="ghost"
-              size="icon"
+            <Button variant="ghost" size="icon" className="hidden lg:inline-flex"
               onClick={() => {
-                const next = resolvedDark ? "light" : "dark";
-                setAppearanceMode(next);
-                window.localStorage.setItem("elaina_appearance_mode", next);
+                setSidebarCollapsed(!sidebarCollapsed);
+                localStorage.setItem("elaina_sidebar", sidebarCollapsed ? "expanded" : "collapsed");
               }}
-              aria-label="切换深浅色模式"
-              title="切换深浅色模式"
-            >
-              {resolvedDark ? <Sun className="size-4" /> : <Moon className="size-4" />}
+              aria-label={sidebarCollapsed ? "展开导航" : "收起导航"}
+              title={sidebarCollapsed ? "展开导航" : "收起导航"}>
+              {sidebarCollapsed ? <PanelLeftOpen /> : <PanelLeftClose />}
+            </Button>
+            <span className="bar-divider" />
+            <BotSelector bots={bots} value={selectedBot} loading={botsLoading} onChange={selectBot} />
+            <span role="status" className={cn("panel-connection", botsError && "is-error", botsLoading && "is-pending")}
+              title={botsError || "面板服务连接状态"}>
+              {botsLoading ? "连接中" : botsError ? "连接异常" : "面板已连接"}
+            </span>
+          </div>
+          <div className="topbar-actions">
+            <Button variant="ghost" size="icon" onClick={() => onMode(dark ? "light" : "dark")}
+              aria-label="切换深浅色模式" title={dark ? "切换到浅色" : "切换到深色"}>
+              {dark ? <Sun /> : <Moon />}
             </Button>
             <ThemeColorPicker value={colorTheme} onChange={selectColorTheme} />
-            <Button
-              className="hidden min-[430px]:inline-flex"
-              variant="ghost"
-              size="icon"
-              onClick={() => void restart()}
-              aria-label="重启框架"
-              title="重启框架"
-            >
-              <RotateCw className="size-4" />
+            <span className="bar-divider" />
+            <Button variant="ghost" size="icon" onClick={() => void restart()} aria-label="重启框架" title="重启框架">
+              <RotateCw />
             </Button>
-            <Button
-              variant="ghost"
-              size="icon"
-              onClick={logout}
-              aria-label="退出登录"
-            >
-              <LogOut className="size-4" />
+            <Button variant="ghost" size="icon" onClick={logout} aria-label="退出登录" title="退出登录">
+              <LogOut />
             </Button>
           </div>
         </header>
-        <main
-          data-page={page}
-          className={cn(
-            "panel-main min-h-0 flex-1",
-            fullBleed ? "overflow-hidden" : "overflow-y-auto",
-          )}
-        >
-          <div
-            className={cn(
-              "workspace-content w-full min-w-0",
-              fullBleed
-                ? "h-full max-w-none p-0"
-                : "max-w-none px-2.5 py-3 min-[360px]:px-3 sm:px-5 sm:py-5 lg:px-6 lg:py-6 2xl:px-8",
-            )}
-          >
-            {!fullBleed && <div className="workspace-heading">
-              <div>
-                <h1>{navigation.find((item) => item.id === page)?.label}</h1>
-                <p>{navigation.find((item) => item.id === page)?.detail}</p>
+        <main key={page} data-page={page} className={cn("panel-main", fullBleed ? "overflow-hidden" : "overflow-y-auto")}>
+          <div className="workspace-content">
+            {!fullBleed && page !== "overview" && (
+              <div className="workspace-heading">
+                <span className="page-icon"><current.icon className="size-5" /></span>
+                <div>
+                  <h1>{current.label}</h1>
+                  <p>{current.detail}</p>
+                </div>
               </div>
-              <span className="workspace-tag"><span />OneBot v11</span>
-            </div>}
-            {content}
+            )}
+            <Suspense fallback={<Busy />}>{content}</Suspense>
           </div>
         </main>
       </div>
@@ -792,29 +593,43 @@ function Shell({
 export default function App() {
   const [authed, setAuthed] = useState<boolean | null>(null);
   const [page, navigate] = usePage();
-  useEffect(() => {
+  const [mode, setMode] = useState<Appearance>(() => {
+    const saved = localStorage.getItem("elaina_appearance_mode");
+    return saved === "light" || saved === "dark" ? saved : "auto";
+  });
+  const [systemDark, setSystemDark] = useState(() => window.matchMedia("(prefers-color-scheme: dark)").matches);
+  const dark = mode === "dark" || (mode === "auto" && systemDark);
+  const chooseMode = (next: Appearance) => {
+    setMode(next);
+    localStorage.setItem("elaina_appearance_mode", next);
+  };
+  useLayoutEffect(() => {
     applyColorTheme(storedColorTheme());
-    const savedAppearance = window.localStorage.getItem("elaina_appearance_mode");
-    const dark = savedAppearance === "dark" || (savedAppearance !== "light" && window.matchMedia("(prefers-color-scheme: dark)").matches);
     document.documentElement.classList.toggle("dark", dark);
     document.documentElement.classList.toggle("light", !dark);
-    api("/api/auth/check")
-      .then(() => setAuthed(true))
-      .catch(() => setAuthed(false));
+    document.querySelector('meta[name="theme-color"]')?.setAttribute("content", dark ? "#131923" : "#f4f6fb");
+  }, [dark]);
+  useEffect(() => {
+    const media = window.matchMedia("(prefers-color-scheme: dark)");
+    const sync = () => setSystemDark(media.matches);
+    media.addEventListener("change", sync);
+    api("/api/auth/check").then(() => setAuthed(true)).catch(() => setAuthed(false));
+    return () => media.removeEventListener("change", sync);
   }, []);
   const logout = async () => {
     await api("/api/auth/logout", { method: "POST" }).catch(() => undefined);
     setAuthed(false);
   };
-  if (authed === null)
+  if (authed === null) {
     return (
       <main className="flex min-h-[100dvh] items-center justify-center bg-background">
         <Loader2 className="size-5 animate-spin text-primary" />
       </main>
     );
+  }
   return authed ? (
-    <Shell page={page} navigate={navigate} logout={logout} />
+    <Shell page={page} navigate={navigate} logout={logout} dark={dark} onMode={chooseMode} />
   ) : (
-    <Login onAuthed={() => setAuthed(true)} />
+    <Login onAuthed={() => setAuthed(true)} dark={dark} mode={mode} onMode={chooseMode} />
   );
 }

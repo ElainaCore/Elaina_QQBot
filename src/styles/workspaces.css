@@ -1,0 +1,102 @@
+/* Account management */
+.access-controls { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.access-controls > .ui-button { flex-shrink: 0; }
+.access-controls .console-tabs { display: flex; }
+.access-controls .console-tabs button { display: flex; align-items: center; padding: 0 11px; gap: 7px; white-space: nowrap; }
+.access-select { display: none; min-width: 0; flex: 1; padding: 0 12px; border: 1px solid; background: var(--card); font-size: 14px; }
+.account-card { container-type: inline-size; }
+.account-grid { grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr)); gap: var(--panel-gap); }
+.account-card .ui-card-content { height: 100%; display: flex; flex-direction: column; }
+.account-card .ui-card-content > div:last-child { margin-top: auto; padding-top: 16px; }
+.account-card h3 { font-size: 15px; }
+.account-facts { gap: 0; background: var(--muted); border-radius: 10px; padding: 10px 0; }
+.account-facts > div { padding: 0 14px; background: transparent; min-width: 0; }
+.account-facts > div + div { border-left: 1px solid var(--input); border-radius: 0; }
+.account-facts p { font-size: 13px; }
+.panel-main .account-card select { height: 40px; font-size: 12px; padding-inline: 7px; background: var(--card); }
+@container (max-width: 375px) {
+  .account-card .ui-card-content > .grid:has(select) { grid-template-columns: minmax(0,1fr); }
+}
+@media (max-width: 815px) {
+  .access-controls .console-tabs { display: none; }
+  .access-controls .access-select { display: block; min-height: 44px; }
+}
+.panel-main[data-page="extensions"] .workspace-content { max-width: none; padding: 0; height: 100%; }
+.extension-empty { display: grid; height: 100%; place-items: center; padding: 20px; }
+.extension-empty > div { width: min(100%, 540px); }
+.extension-symbol { display: grid; width: 54px; height: 54px; margin-inline: auto; place-items: center; border-radius: 16px; background: var(--accent); color: var(--accent-foreground); font-size: 24px; font-weight: 700; }
+
+/* Log viewer */
+.logs-tools { flex-shrink: 0; }
+.log-filters { display: flex; gap: 4px; max-width: 100%; overflow-x: auto; }
+.log-filters > button { color: var(--muted-foreground); }
+.log-filters > button[aria-pressed="true"] { background: var(--accent); color: var(--accent-foreground); font-weight: 650; }
+.log-filters > button > span { color: inherit; font-variant-numeric: tabular-nums; border: 0; padding: 2px 7px; background: var(--muted); }
+.log-filters > button[aria-pressed="true"] > span { background: var(--card); }
+.logs-viewport { max-height: 68dvh; overflow: auto; font-variant-numeric: tabular-nums; }
+.log-row { padding: 13px 12px; }
+.log-row + .log-row { border-top: 1px solid var(--border); }
+.log-row[open], .log-row:hover { background: color-mix(in srgb, var(--muted) 65%, transparent); }
+.log-row[data-type="error"] summary { color: var(--destructive); }
+.log-row summary { align-items: center; }
+.log-row summary > svg { margin: 0; }
+.log-row summary .font-mono { font-size: 12px; }
+.log-row summary .text-sm { font-weight: 400; }
+.log-row[open] summary > span:last-child { color: var(--accent-foreground); }
+
+.log-message-preview {
+  max-height: 22rem;
+  padding: 12px 16px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  background: var(--card);
+  font-size: 14px;
+  line-height: 1.65;
+}
+
+/* Framework configuration */
+.config-workspace { display: grid; grid-template-columns: clamp(162px, 14vw, 224px) minmax(0, 1fr); align-items: start; gap: var(--panel-gap); }
+.config-modes, .config-groups { border: 1px solid var(--border); background: var(--card); box-shadow: var(--shadow-card); }
+.config-modes { display: flex; gap: 4px; padding: 4px; border-radius: 12px; }
+.config-groups { display: grid; gap: 5px; padding: 8px; border-radius: var(--panel-radius); }
+.config-groups > button { display: flex; align-items: center; justify-content: space-between; gap: 8px; border-radius: 9px; padding: 12px; font-size: 14px; text-align: left; }
+.config-groups > button > span + span { font-size: 12px; font-variant-numeric: tabular-nums; color: var(--muted-foreground); }
+.config-groups > button:hover { background: var(--muted); }
+.config-groups > button[aria-current="page"], .config-modes > button[aria-pressed="true"] { background: var(--accent); color: var(--accent-foreground); font-weight: 600; }
+.config-group-content { min-width: 0; }
+.config-group-content .ui-card-header { border-bottom: 1px solid var(--border); margin-bottom: var(--panel-pad); }
+.config-group-content .ui-card-content { gap: 20px; }
+.config-group-content .min-h-14 { min-height: 60px; padding: 8px 12px; gap: 10px; }
+.config-group-content .ui-card-content > label:has(textarea) { grid-column: 1 / -1; }
+.config-group-content .ui-card-content > label > textarea { min-height: 80px; height: 90px; }
+.config-group-content input { background: color-mix(in srgb, var(--muted) 52%, var(--card)); }
+.panel-main[data-page="config"] section > .ui-card textarea { height: max(220px, calc(100dvh - 300px)); }
+
+@media (min-width: 768px) {
+  .panel-main[data-page="logs"] section > .ui-card { display: flex; flex-direction: column; flex: 1; min-height: 0; overflow: hidden; }
+  .panel-main[data-page="logs"] section > .ui-card > .ui-card-content { display: flex; flex-direction: column; flex: 1; min-height: 0; overflow: auto; padding: 10px; }
+  .logs-viewport { flex: 1; min-height: 0; max-height: none; }
+}
+@media (max-width: 767px) {
+  .config-workspace { grid-template-columns: minmax(0, 1fr); }
+  .config-groups { display: flex; overflow-x: auto; padding: 5px; }
+  .config-groups > button { flex: 1 0 auto; font-size: 13px; white-space: nowrap; padding: 9px; }
+  .account-grid { grid-template-columns: minmax(0, 1fr); }
+  .log-row { padding-inline: 3px; }
+  .log-filters { width: 100%; display: grid; grid-template-columns: repeat(5, minmax(0,1fr)); }
+  .log-filters .ui-button { padding: 5px 0; gap: 3px; flex-direction: column; height: auto; }
+  .log-filters > button > span { padding: 0 5px; }
+  .log-row summary .text-sm { flex-basis: 100%; }
+  .logs-tools > button { padding-inline: 5px; }
+}
+@media (min-width: 768px) and (max-height: 580px) {
+  .panel-main[data-page="database"] .workspace-content { min-height: 580px; }
+}
+@media (max-width: 365px) {
+  .config-groups > button { font-size: 12px; padding-inline: 6px; }
+  .logs-tools { padding: 6px; gap: 4px; }
+  .logs-tools > span { padding-inline: 4px; font-size: 11px; }
+}

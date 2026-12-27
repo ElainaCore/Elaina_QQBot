@@ -1,15 +1,16 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
-import { FileImage, FileText, MessageSquare, RefreshCw, Reply, Search, Send, Trash2, X } from "lucide-react";
+import { memo, useEffect, useRef, useState } from "react";
+import { isMarkdownText, MessageMarkdown, renderMentionText } from "@/components/message-markdown";
+import * as Popover from "@radix-ui/react-popover";
+import { ArrowLeft, Ellipsis, FileImage, FileText, MessageCircle, MessagesSquare, PencilLine, RefreshCw, Reply, Search, Send, Undo2, UserRound, UsersRound, X } from "lucide-react";
 import { api, type ApiData } from "@/api";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { Input } from "@/components/ui/input";
+import { Card } from "@/components/ui/card";
 import { useAppDialog } from "@/components/ui/app-dialog";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { useToast } from "@/components/ui/toast";
-import { Busy, FeatureHeading, Notice, SelectBox, errorMessage } from "@/features/shared";
+import { Busy, errorMessage } from "@/features/shared";
 import { cn } from "@/lib/utils";
+import "@/styles/messages.css";
 
 function LazyAvatar({ src, label, className }: { src: string; label: string; className?: string }) {
   const [sourceIndex, setSourceIndex] = useState(0);
@@ -45,66 +46,105 @@ function mentionMap(message: ApiData): Record<string, string> {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, string> : {};
 }
 
-function renderMentionText(value: string, names: Record<string, string>): ReactNode {
-  const parts: ReactNode[] = [];
-  const pattern = /@([0-9]{4,12}|all)/g;
-  let cursor = 0;
-  let match: RegExpExecArray | null;
-  while ((match = pattern.exec(value))) {
-    if (match.index > cursor) parts.push(value.slice(cursor, match.index));
-    const target = match[1];
-    const nickname = names[target] || (target === "all" ? "全体成员" : target);
-    parts.push(<span key={match.index + "-" + target} className="rounded-sm bg-primary/10 px-0.5 font-medium text-primary">@{nickname}</span>);
-    cursor = match.index + match[0].length;
+// Embedded QQ uses data.content. Some OneBot adapters put the payload inside
+// data.data or serialize the Markdown object as JSON.
+function markdownSource(payload: unknown): string {
+  let value = payload;
+  for (let i = 0; i < 4; i++) {
+    if (typeof value === "string") {
+      if (!value.trimStart().startsWith("{")) return value;
+      try {
+        const parsed = JSON.parse(value);
+        if (!parsed?.markdown && !parsed?.content && !parsed?.text) return value;
+        value = parsed;
+      } catch { return String(value); }
+    } else if (value && typeof value === "object") {
+      const data = value as ApiData;
+      value = data.markdown || data.content || data.text || data.data;
+    } else break;
   }
-  if (cursor < value.length) parts.push(value.slice(cursor));
-  return parts.length ? parts : value;
+  return typeof value === "string" ? value : "";
+}
+
+function cqSegments(text: string): ApiData[] {
+  const decode = (value: string) => value.replaceAll("&#44;", ",").replaceAll("&#91;", "[").replaceAll("&#93;", "]").replaceAll("&amp;", "&");
+  const segments: ApiData[] = [];
+  let offset = 0;
+  for (const match of text.matchAll(/\[CQ:(\w+)(,[^\]]*)?\]/gi)) {
+    if (match.index > offset) segments.push({ type: "text", data: { text: decode(text.slice(offset, match.index)) } });
+    const fields = (match[2] || "").split(",").slice(1).map((pair) => {
+      const index = pair.indexOf("=");
+      return index < 0 ? [pair, ""] : [pair.slice(0, index), decode(pair.slice(index + 1))];
+    });
+    segments.push({ type: match[1].toLowerCase(), data: Object.fromEntries(fields) });
+    offset = match.index + match[0].length;
+  }
+  if (offset < text.length) segments.push({ type: "text", data: { text: decode(text.slice(offset)) } });
+  return segments;
 }
 
 function messageSegments(message: ApiData): ApiData[] {
-  if (Array.isArray(message.message_segments)) return message.message_segments;
-  if (Array.isArray(message.message)) return message.message;
-  if (typeof message.raw_message === "string") {
-    try {
-      const raw = JSON.parse(message.raw_message) as ApiData;
-      return Array.isArray(raw.message) ? raw.message : [];
-    } catch {
-      return [];
-    }
+  if (Array.isArray(message.message_segments) && message.message_segments.length) return message.message_segments;
+  if (Array.isArray(message.message) && message.message.length) return message.message;
+  let raw = message.raw_message || message.raw_response || message.raw_data;
+  if (typeof raw === "string" && raw.trimStart().startsWith("{")) {
+    try { raw = JSON.parse(raw); } catch { /* The raw message can also be plain text. */ }
   }
+  if (Array.isArray(raw?.message) && raw.message.length) return raw.message;
+  if (raw?.message?.type === "markdown") return [raw.message];
+  const payload = message.markdown || raw?.markdown;
+  if (payload) return [{ type: "markdown", data: payload }];
+  const type = String(message.msg_type ?? raw?.msg_type ?? message.message_type ?? message.type ?? "").toLowerCase();
+  if (type === "markdown" || type === "2") return [{ type: "markdown", data: message.data || message.content || raw?.content }];
+  for (const value of [message.content, message.message, message.raw_content, raw?.message, raw?.raw_message, raw]) {
+    if (typeof value === "string" && /\[CQ:markdown,/i.test(value)) return cqSegments(value);
+  }
+  if (typeof raw?.message === "string" && raw.message && !message.content) return [{ type: "text", data: { text: raw.message } }];
   return [];
 }
 
 function messageMentionIds(message: ApiData): string[] {
   const ids = new Set<string>();
+  const collect = (text: string) => {
+    for (const match of text.matchAll(/@!?(\d{4,12})(?!\d)|<qqbot-at-user\s+id=["'](\d{4,12})["']/gi)) ids.add(match[1] || match[2]);
+  };
   for (const segment of messageSegments(message)) {
-    if (String(segment.type || "") !== "at") continue;
+    const type = String(segment.type || "").toLowerCase();
+    if (type === "markdown") collect(markdownSource(segment.data || segment));
+    if (type !== "at") continue;
     const data = segment.data && typeof segment.data === "object" ? segment.data as ApiData : {};
     const target = String(data.qq || data.user_id || data.target || "");
     if (/^\d{4,12}$/.test(target)) ids.add(target);
   }
-  for (const match of String(message.content || "").matchAll(/@(\d{4,12})/g)) ids.add(match[1]);
+  collect(String(message.content || ""));
   return [...ids];
 }
 
-function MessageContent({ message }: { message: ApiData }) {
+export const MessageContent = memo(function MessageContent({ message }: { message: ApiData }) {
   if (message.recalled) return <span>[消息已撤回]</span>;
   const names = mentionMap(message);
   const segments = messageSegments(message);
-  if (!segments.length) return <>{renderMentionText(String(message.content || "[空消息]"), names)}</>;
+  const textContent = (text: string, key: number) => isMarkdownText(text)
+    ? <MessageMarkdown key={key} content={text} mentions={names} />
+    : <span key={key}>{renderMentionText(text, names)}</span>;
+  if (!segments.length) return textContent(String(message.content || message.raw_content || message.message || "[空消息]"), 0);
   return <>{segments.map((segment, index) => {
-    const type = String(segment.type || "");
+    const type = String(segment.type || "").toLowerCase();
     const data = segment.data && typeof segment.data === "object" ? segment.data as ApiData : {};
-    if (type === "text") return <span key={index}>{renderMentionText(String(data.text || ""), names)}</span>;
+    if (type === "text") return textContent(String(data.text ?? segment.text ?? (typeof segment.data === "string" ? segment.data : "")), index);
+    if (type === "markdown") {
+      const content = markdownSource(segment.data || segment);
+      return content ? <MessageMarkdown key={index} content={content} mentions={names} /> : <span key={index}>[Markdown]</span>;
+    }
     if (type === "at") {
       const target = String(data.qq || data.user_id || data.target || "");
       const nickname = String(data.name || names[target] || (target === "all" ? "全体成员" : target || "未知"));
-      return <span key={index} className="rounded-sm bg-primary/10 px-0.5 font-medium text-primary">@{nickname}</span>;
+      return <span key={index} className="qq-mention">@{nickname}</span>;
     }
     const labels: Record<string, string> = { image: "[图片]", record: "[语音]", video: "[视频]", file: "[文件]", face: "[表情]", forward: "[合并转发]", reply: "[回复]" };
-    return <span key={index}>{labels[type] || (type ? "[" + type + "]" : "")}</span>;
+    return <span key={index}>{Object.hasOwn(labels, type) ? labels[type] : type ? "[" + type + "]" : ""}</span>;
   })}</>;
-}
+});
 
 function rawMessageText(message: ApiData): string {
   const raw = message.raw_message;
@@ -144,24 +184,57 @@ function rawPbText(pb: ApiData): string {
 }
 
 function quotedMessageSummary(message: ApiData): string {
-  const text = String(message.content || message.raw_content || "").replace(/\s+/g, " ").trim();
+  const segments = messageSegments(message);
+  const markdown = segments.filter((item) => String(item.type).toLowerCase() === "markdown").map((item) => markdownSource(item.data || item)).join(" ");
+  const text = String(markdown || message.content || message.raw_content || "").replace(/\s+/g, " ").trim();
   if (text) return text.length > 90 ? text.slice(0, 90) + "…" : text;
-  const types = messageSegments(message).map((segment) => String(segment.type || "")).filter((type) => type && type !== "reply");
+  const types = segments.map((segment) => String(segment.type || "")).filter((type) => type && type !== "reply");
   const labels: Record<string, string> = { image: "[图片]", record: "[语音]", video: "[视频]", file: "[文件]" };
   return types.length ? types.map((type) => labels[type] || "[" + type + "]").join(" ") : "[消息]";
 }
+
+function MessageActions({ message, recalling, onQuote, onRecall, onInspect }: {
+  message: ApiData;
+  recalling: boolean;
+  onQuote: () => void;
+  onRecall: () => void;
+  onInspect: () => void;
+}) {
+  const actionable = Boolean(message.message_id) && !message.recalled;
+  return <Popover.Root>
+    <Popover.Trigger className="messages-more" aria-label="消息操作" title="消息操作">
+      <Ellipsis size={17} />
+    </Popover.Trigger>
+    <Popover.Portal>
+      <Popover.Content className="messages-menu" sideOffset={5} collisionPadding={8} aria-label="消息操作">
+        {actionable && <Popover.Close onClick={onQuote}><Reply />引用此消息</Popover.Close>}
+        <Popover.Close onClick={onInspect}><FileText />查看原始内容</Popover.Close>
+        {actionable && <Popover.Close className="text-destructive" disabled={recalling} onClick={onRecall}>
+          <Undo2 />{recalling ? "撤回中…" : "撤回此消息"}
+        </Popover.Close>}
+      </Popover.Content>
+    </Popover.Portal>
+  </Popover.Root>;
+}
+
+type ConversationDraft = {
+  text: string;
+  image: File | null;
+  type: "text" | "media";
+  quote: ApiData | null;
+};
+
+const emptyDraft: ConversationDraft = { text: "", image: null, type: "text", quote: null };
 
 export function MessagesPage({
   bots,
   selectedBot: bot,
   botsLoading,
-  onSelectBot,
   onRefreshBots,
 }: {
   bots: ApiData[];
   selectedBot: string;
   botsLoading: boolean;
-  onSelectBot: (value: string) => void;
   onRefreshBots: () => void;
 }) {
   const dialog = useAppDialog();
@@ -171,15 +244,26 @@ export function MessagesPage({
   const [chats, setChats] = useState<ApiData[]>([]);
   const [selected, setSelected] = useState<ApiData | null>(null);
   const [history, setHistory] = useState<ApiData[]>([]);
-  const [draft, setDraft] = useState("");
-  const [image, setImage] = useState<File | null>(null);
-  const [messageType, setMessageType] = useState<"text" | "media">("text");
+  // Keep the composer local to its recipient when the list and conversation share a screen.
+  const [drafts, setDrafts] = useState<Record<string, ConversationDraft>>({});
+  const draftKey = [bot || selected?.bot_qq, chatType, selected?.chat_id].join("/");
+  const currentDraft = drafts[draftKey] || emptyDraft;
+  const { text: draft, image, type: messageType, quote: quotedMessage } = currentDraft;
+  const updateDraft = (fields: Partial<ConversationDraft>) => {
+    setDrafts((current) => ({ ...current, [draftKey]: { ...(current[draftKey] || emptyDraft), ...fields } }));
+  };
   const [sending, setSending] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState(false);
+  const [chatsError, setChatsError] = useState(false);
   const [recallStatus, setRecallStatus] = useState<Record<string, string>>({});
   const [rawMessage, setRawMessage] = useState<ApiData | null>(null);
-  const [quotedMessage, setQuotedMessage] = useState<ApiData | null>(null);
   const historyViewportRef = useRef<HTMLDivElement>(null);
+  const imageInputRef = useRef<HTMLInputElement>(null);
+  const draftRef = useRef<HTMLTextAreaElement>(null);
+  const chatsRequest = useRef(0);
+  const historyRequest = useRef(0);
   const shouldScrollToBottomRef = useRef(false);
 
   const avatarUrl = (chat: ApiData) => {
@@ -190,47 +274,73 @@ export function MessagesPage({
       : `https://q1.qlogo.cn/g?b=qq&nk=${id}&s=100`;
   };
 
-  const loadChats = async () => {
+  const loadChats = async (query = search) => {
+    const request = ++chatsRequest.current;
     setLoading(true);
+    setChatsError(false);
     try {
       const data = await api<ApiData>("/api/message/chats", {
         method: "POST",
-        body: JSON.stringify({ bot_qq: bot, type: chatType, search, page: 1, page_size: 1000 }),
+        body: JSON.stringify({ bot_qq: bot, type: chatType, search: query, page: 1, page_size: 1000 }),
       });
-      setChats(Array.isArray(data.data?.chats) ? data.data.chats : []);
-    } catch (error) { toast(errorMessage(error, "读取会话失败"), { variant: "error" }); }
-    finally { setLoading(false); }
+      if (request !== chatsRequest.current) return;
+      const items: ApiData[] = Array.isArray(data.data?.chats) ? data.data.chats : [];
+      setChats(items);
+      setSelected((current) => current && (items.find((chat) => chat.chat_id === current.chat_id && chat.bot_qq === current.bot_qq) || current));
+    } catch (error) {
+      if (request !== chatsRequest.current) return;
+      setChatsError(true);
+      toast(errorMessage(error, "读取会话失败"), { variant: "error" });
+    } finally {
+      if (request === chatsRequest.current) setLoading(false);
+    }
+  };
+
+  const closeChat = () => {
+    historyRequest.current++;
+    setSelected(null);
+    setHistory([]);
+    setHistoryLoading(false);
+    setHistoryError(false);
+    setRecallStatus({});
   };
 
   useEffect(() => {
-    setSelected(null);
-    setHistory([]);
-    setRecallStatus({});
-    setQuotedMessage(null);
-    loadChats();
+    closeChat();
+    setChats([]);
+    setSearch("");
+    void loadChats("");
+    return () => {
+      chatsRequest.current++;
+      historyRequest.current++;
+    };
   }, [chatType, bot]);
 
   useEffect(() => {
-    if (!shouldScrollToBottomRef.current || !historyViewportRef.current) return;
+    if (historyLoading || !shouldScrollToBottomRef.current || !historyViewportRef.current) return;
     const frame = window.requestAnimationFrame(() => {
       const viewport = historyViewportRef.current;
       if (viewport) viewport.scrollTop = viewport.scrollHeight;
       shouldScrollToBottomRef.current = false;
     });
     return () => window.cancelAnimationFrame(frame);
-  }, [history]);
+  }, [history, historyLoading]);
 
   const openChat = async (chat: ApiData) => {
+    const request = ++historyRequest.current;
     const changesChat = String(selected?.chat_id || "") !== String(chat.chat_id || "") || String(selected?.bot_qq || "") !== String(chat.bot_qq || "");
     setSelected(chat);
+    setHistoryLoading(true);
+    setHistoryError(false);
     shouldScrollToBottomRef.current = true;
     setRecallStatus({});
-    if (changesChat) setQuotedMessage(null);
+    if (changesChat) setHistory([]);
     try {
       const data = await api<ApiData>("/api/message/history", {
         method: "POST",
         body: JSON.stringify({ bot_qq: bot || chat.bot_qq, chat_type: chatType, chat_id: chat.chat_id, count: 50 }),
       });
+      if (request !== historyRequest.current) return;
       const messages = Array.isArray(data.data?.messages) ? data.data.messages : [];
       const mentionIds = [...new Set(messages.flatMap(messageMentionIds))];
       if (!mentionIds.length) {
@@ -243,15 +353,22 @@ export function MessagesPage({
           body: JSON.stringify({ user_ids: mentionIds, bot_qq: bot || chat.bot_qq }),
         });
         const fallbackNames = nicknameData.data?.nicknames && typeof nicknameData.data.nicknames === "object" ? nicknameData.data.nicknames : {};
-        setHistory(messages.map((message: ApiData) => ({ ...message, mentions: { ...fallbackNames, ...mentionMap(message) } })));
+        if (request === historyRequest.current) setHistory(messages.map((message: ApiData) => ({ ...message, mentions: { ...fallbackNames, ...mentionMap(message) } })));
       } catch {
-        setHistory(messages);
+        if (request === historyRequest.current) setHistory(messages);
       }
-    } catch (error) { toast(errorMessage(error, "读取历史失败"), { variant: "error" }); }
+    } catch (error) {
+      if (request !== historyRequest.current) return;
+      setHistoryError(true);
+      toast(errorMessage(error, "读取历史失败"), { variant: "error" });
+    } finally {
+      if (request === historyRequest.current) setHistoryLoading(false);
+    }
   };
 
   const send = async () => {
     if (sending || !selected || (!draft.trim() && !image)) return;
+    const conversation = historyRequest.current;
     const sentText = draft.trim();
     const sentImage = image;
     const sentQuotedMessage = quotedMessage;
@@ -277,21 +394,28 @@ export function MessagesPage({
       ]);
       window.clearTimeout(timeoutId);
       const clearSentDraft = () => {
-        setDraft((current) => current.trim() === sentText ? "" : current);
-        setImage((current) => current === sentImage ? null : current);
-        setQuotedMessage((current) => String(current?.message_id || "") === String(sentQuotedMessage?.message_id || "") ? null : current);
+        setDrafts((all) => {
+          const current = all[draftKey];
+          if (!current) return all;
+          return { ...all, [draftKey]: {
+            ...current,
+            text: current.text.trim() === sentText ? "" : current.text,
+            image: current.image === sentImage ? null : current.image,
+            quote: current.quote === sentQuotedMessage ? null : current.quote,
+          } };
+        });
       };
       if (result.state === "error") throw result.error;
       clearSentDraft();
       if (result.state === "success") {
         toast("消息发送成功");
-        void openChat(selected);
+        if (conversation === historyRequest.current) void openChat(selected);
       } else {
         toast("消息已提交，发送结果正在同步", { variant: "info" });
         void request.then((lateResult) => {
           if (lateResult.state === "success") {
             toast("消息发送成功");
-            void openChat(selected);
+            if (conversation === historyRequest.current) void openChat(selected);
           } else {
             toast(errorMessage(lateResult.error, "发送结果确认失败"), { variant: "error" });
           }
@@ -328,99 +452,151 @@ export function MessagesPage({
   };
 
   const selectedId = selected ? String(selected.chat_id || "") : "";
-  return <section className="space-y-4">
-    <FeatureHeading icon={MessageSquare} title="消息" detail="好友与群列表、历史消息和消息发送" />
-    <Card className="messages-card overflow-hidden">
-      <CardContent className="p-0">
-        <div className="flex flex-wrap items-center gap-2 border-b p-2.5 sm:p-3">
-          <select
-            value={bot}
-            disabled={botsLoading || !bots.length}
-            onChange={(event) => onSelectBot(event.target.value)}
-            aria-label="选择机器人"
-            className="h-10 w-full min-w-0 rounded-md border border-border bg-background px-3 text-sm outline-none focus-visible:ring-[3px] focus-visible:ring-ring/40 disabled:opacity-60 sm:w-[220px]"
-          >
-            {!bots.length && <option value="">暂无机器人</option>}
-            {bots.length > 1 && <option value="">全部机器人</option>}
-            {bots.map((item, index) => {
-              const value = String(item.bot_qq || item.qq || item.uin || item.bot_id || "");
-              return value ? <option key={value || index} value={value}>{String(item.name || item.nickname || value)} · {value}</option> : null;
-            })}
-          </select>
-          <div className="flex shrink-0 rounded-md border bg-muted/30 p-0.5">
-            <Button variant={chatType === "group" ? "default" : "ghost"} size="sm" onClick={() => setChatType("group")}>群消息</Button>
-            <Button variant={chatType === "user" ? "default" : "ghost"} size="sm" onClick={() => setChatType("user")}>好友消息</Button>
+  const group = chatType === "group";
+  const searchLabel = group ? "搜索群名称或群号" : "搜索好友昵称或 QQ";
+  const resetSearch = () => { setSearch(""); void loadChats(""); };
+  const refreshContacts = () => { onRefreshBots(); void loadChats(); };
+
+  return <section className="messages-page">
+    <div className="messages-workspace" data-chat-open={Boolean(selected)}>
+      <Card className="messages-directory">
+        <div className="messages-filters">
+          <div className="flex items-center gap-2">
+            <h2 className="text-[15px] font-semibold">会话列表</h2>
+            <span className="messages-count">{loading ? "…" : chats.length}</span>
+            <button type="button" className="messages-icon ml-auto" onClick={refreshContacts} disabled={loading || botsLoading} title="刷新机器人与联系人" aria-label="刷新机器人与联系人">
+              <RefreshCw size={16} className={loading || botsLoading ? "animate-spin" : ""} />
+            </button>
           </div>
-          <Input className="w-full min-w-0 sm:flex-1" value={search} onChange={(event) => setSearch(event.target.value)} placeholder={chatType === "group" ? "搜索群名称或群号" : "搜索好友昵称或 QQ"} onKeyDown={(event) => { if (event.key === "Enter") loadChats(); }} />
-          <Button size="sm" variant="outline" onClick={loadChats}><Search className="size-3.5" />查询</Button>
-          <Button size="icon" variant="ghost" onClick={() => { onRefreshBots(); void loadChats(); }} title="刷新机器人与联系人"><RefreshCw className="size-4" /></Button>
+          <div className="messages-tabs" role="group" aria-label="会话类型">
+            <button type="button" aria-pressed={group} onClick={() => setChatType("group")}><UsersRound size={15} />群消息</button>
+            <button type="button" aria-pressed={!group} onClick={() => setChatType("user")}><UserRound size={15} />好友消息</button>
+          </div>
+          <form className="messages-search" role="search" onSubmit={(event) => { event.preventDefault(); void loadChats(); }}>
+            <button type="submit" className="messages-icon" aria-label="查询会话" title="查询会话"><Search size={16} /></button>
+            <input aria-label={searchLabel} placeholder={searchLabel} value={search} enterKeyHint="search" onChange={(event) => {
+              const value = event.target.value;
+              setSearch(value);
+              if (!value) void loadChats("");
+            }} />
+            {search && <button type="button" className="messages-icon" aria-label="清空搜索" onClick={resetSearch}><X size={15} /></button>}
+          </form>
         </div>
-        <div className="messages-workspace grid min-h-0 md:min-h-[640px] md:grid-cols-[clamp(190px,28vw,230px)_minmax(0,1fr)] xl:grid-cols-[240px_minmax(0,1fr)]">
-          <aside className="min-w-0 border-b md:border-b-0 md:border-r">
-            <div className="flex items-center justify-between border-b px-4 py-3">
-              <div><p className="text-sm font-semibold">{chatType === "group" ? "群列表" : "好友列表"}</p><p className="text-xs text-muted-foreground">共 {chats.length} 个</p></div>
-              <Badge variant="secondary">全部</Badge>
+        <div className="messages-chat-list" aria-busy={loading}>
+          {loading ? <Busy /> : chatsError ? <div className="messages-empty">
+            <p>会话列表加载失败</p>
+            <Button variant="link" onClick={refreshContacts}>重新加载</Button>
+          </div> : chats.length ? chats.map((chat, index) => {
+            const active = selectedId === String(chat.chat_id || "") && String(selected?.bot_qq || "") === String(chat.bot_qq || "");
+            const name = chatDisplayName(chat);
+            const time = String(chat.last_time || "");
+            return <button key={String(chat.bot_qq || "") + "-" + String(chat.chat_id || index)} type="button" onClick={() => openChat(chat)}
+              className="messages-contact" aria-current={active ? "true" : undefined} title={name + " · " + chat.chat_id}>
+              <LazyAvatar src={avatarUrl(chat)} label={name} className="messages-avatar size-10" />
+              <span className="min-w-0 flex-1">
+                <span className="flex items-baseline gap-1.5">
+                  <strong className="min-w-0 flex-1 truncate text-sm font-semibold">{name}</strong>
+                  <time className="text-[11px] tabular-nums text-muted-foreground" title={time}>{time.slice(11, 16)}</time>
+                </span>
+                <span className="mt-1 block truncate text-xs text-muted-foreground">{chat.last_content || "暂无消息"}</span>
+                {!bot && bots.length > 1 && <span className="mt-1 block truncate text-[11px] text-muted-foreground">接入账号 {chat.bot_qq}</span>}
+              </span>
+            </button>;
+          }) : <div className="messages-empty">
+            {search ? <><Search size={24} /><p>没有找到匹配的会话</p><Button variant="link" onClick={resetSearch}>清空搜索</Button></> :
+              <>{group ? <UsersRound size={24} /> : <UserRound size={24} />}<p>{group ? "暂无群聊" : "暂无好友"}</p></>}
+          </div>}
+        </div>
+      </Card>
+      <Card className="messages-conversation">
+        {!selected ? <div className="messages-welcome">
+          <div className="messages-illustration" aria-hidden="true"><MessagesSquare size={44} strokeWidth={1.7} /><Send size={24} /></div>
+          <h2>选择一个会话</h2>
+          <p>在左侧选择{group ? "群聊" : "好友"}，查看历史消息或发送新消息</p>
+        </div> : <>
+          <div className="messages-header">
+            <button type="button" className="messages-icon messages-back" onClick={closeChat} aria-label="返回会话列表"><ArrowLeft size={19} /></button>
+            <LazyAvatar src={avatarUrl(selected)} label={chatDisplayName(selected)} className="messages-avatar size-10" />
+            <div className="min-w-0 flex-1">
+              <h2 className="truncate text-[15px] font-semibold" title={chatDisplayName(selected)}>{chatDisplayName(selected)}</h2>
+              <div className="messages-identity">
+                <span>{group ? "群号 " : "QQ "}{selected.chat_id}</span><span>接入账号 {selected.bot_qq || bot || "自动选择"}</span>
+              </div>
             </div>
-            <div className="messages-chat-list max-h-[42dvh] space-y-1 overflow-y-auto overscroll-contain p-2 md:max-h-[590px]">
-              {loading ? <Busy /> : chats.length ? chats.map((chat, index) => {
-                const active = selectedId === String(chat.chat_id || "") && String(selected?.bot_qq || "") === String(chat.bot_qq || "");
-                return <button key={String(chat.bot_qq || "") + "-" + String(chat.chat_id || index)} type="button" onClick={() => openChat(chat)} className={cn("flex w-full min-w-0 items-center gap-2 rounded-md px-2.5 py-2.5 text-left transition-colors hover:bg-muted/70", active && "bg-primary/10 text-primary")}>
-                  <LazyAvatar src={avatarUrl(chat)} label={chatDisplayName(chat)} className="size-9" />
-                  <div className="min-w-0 flex-1"><div className="flex items-baseline gap-1.5"><p className="min-w-0 truncate text-sm font-medium">{chatDisplayName(chat)}</p><span className="shrink-0 text-[10px] text-muted-foreground">{chat.chat_id}</span></div><div className="mt-0.5 flex items-center gap-2"><p className="min-w-0 flex-1 truncate text-xs text-muted-foreground">{chat.last_content || "暂无消息"}</p><span className="shrink-0 text-[10px] text-muted-foreground">{String(chat.last_time || "").slice(11, 16)}</span></div></div>
-                </button>;
-              }) : <Notice text={chatType === "group" ? "暂无群列表" : "暂无好友列表"} />}
-            </div>
-          </aside>
-          <div className="flex min-w-0 flex-col">
-            <div className="flex min-h-[68px] flex-wrap items-center justify-between gap-3 border-b px-3 py-3 sm:px-4">
-              <div className="min-w-0 flex-1"><p className="break-words font-semibold">{selected ? chatDisplayName(selected) : "请选择会话"}</p><p className="break-words text-xs text-muted-foreground">{selected ? (chatType === "group" ? "群号：" : "QQ：") + selected.chat_id + " · 接入账号：" + (selected.bot_qq || bot || "自动选择") : "从列表选择好友或群后即可查看和发送消息"}</p></div>
-              {selected && chatType === "group" && <Button className="w-full min-[380px]:w-auto" size="sm" variant="outline" onClick={editRemark}>群备注</Button>}
-            </div>
-            <div ref={historyViewportRef} className="messages-history min-h-[300px] flex-1 space-y-3 overflow-y-auto overscroll-contain bg-muted/20 p-2.5 sm:min-h-[360px] sm:p-4 md:max-h-[470px]">
-              {selected && history.length ? history.map((message, index) => {
-                const id = message.message_id || message.id;
-                const recallable = Boolean(message.message_id);
-                const outgoing = Boolean(message.is_self);
-                const senderId = outgoing ? String(message.bot_qq || selected?.bot_qq || bot || "") : messageSenderId(message);
-                const rowStatus = recallStatus[String(id || "")];
-                const avatar = senderId ? "https://thirdqq.qlogo.cn/g?b=qq&nk=" + encodeURIComponent(senderId) + "&s=100" : "";
-                return <div key={String(id || index)} className={cn("group flex min-w-0 items-start gap-1.5 sm:gap-2", outgoing && "flex-row-reverse")}>
-                  <LazyAvatar src={avatar} label={outgoing ? "我" : String(message.nickname || senderId || "?")} className="mt-1 size-8 border bg-background" />
-                  <div className="flex min-w-0 max-w-[calc(100%-2.25rem)] flex-1 items-end gap-1 sm:max-w-[88%] sm:flex-initial sm:gap-1.5">
-                  <div className={cn("min-w-0 flex-1 rounded-lg border px-3 py-2 text-sm shadow-sm", outgoing ? "border-primary/20 bg-primary/10" : "bg-background")}>
-                    <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 text-[11px] text-muted-foreground"><span className="min-w-0 break-words">{outgoing ? "我（QQ " + senderId + "）" : message.nickname && senderId ? message.nickname + "（QQ " + senderId + "）" : message.nickname || "QQ " + (senderId || "未知")}</span><span className="shrink-0">{message.timestamp || ""}</span></div>
-                    <p className="mt-1 whitespace-pre-wrap break-words"><MessageContent message={message} /></p>
-                  </div>
-                    <div className="flex w-[4.5rem] shrink-0 flex-col items-start gap-1 sm:w-auto">
-                      <button type="button" aria-label="引用此消息" title={message.message_id ? "引用此消息" : "该消息没有可用的消息 ID"} disabled={!message.message_id || message.recalled} onClick={() => setQuotedMessage(message)} className="inline-flex items-center gap-1 px-1 text-[11px] text-muted-foreground transition-colors hover:text-primary focus-visible:text-primary disabled:cursor-not-allowed disabled:opacity-40"><Reply className="size-3" />引用</button>
-                      {recallable && !message.recalled && <button type="button" aria-label="撤回此消息" disabled={rowStatus === "撤回中…"} onClick={() => recall(message)} className="px-1 text-[11px] text-muted-foreground transition-colors hover:text-destructive focus-visible:text-destructive disabled:cursor-wait disabled:opacity-60">{rowStatus === "撤回中…" ? "撤回中" : "撤回"}</button>}
-                      <button type="button" aria-label="查看原始内容" onClick={() => setRawMessage(message)} className="px-1 text-[11px] text-muted-foreground transition-colors hover:text-primary focus-visible:text-primary">原始内容</button>
+            {group && <button type="button" className="messages-icon" onClick={editRemark} title="群备注" aria-label="群备注"><PencilLine size={16} /></button>}
+            <button type="button" className="messages-icon" onClick={() => openChat(selected)} disabled={historyLoading} title="刷新消息" aria-label="刷新消息">
+              <RefreshCw size={16} className={historyLoading ? "animate-spin" : ""} />
+            </button>
+          </div>
+          <div ref={historyViewportRef} className="messages-history" aria-label="历史消息" aria-busy={historyLoading}>
+            {history.length ? history.map((message, index) => {
+              const id = message.message_id || message.id;
+              const outgoing = Boolean(message.is_self);
+              const senderId = outgoing ? String(message.bot_qq || selected.bot_qq || bot || "") : messageSenderId(message);
+              const sender = outgoing ? "我" : String(message.nickname || senderId || "未知用户");
+              const avatar = senderId ? "https://thirdqq.qlogo.cn/g?b=qq&nk=" + encodeURIComponent(senderId) + "&s=100" : "";
+              const timestamp = String(message.timestamp || "");
+              const date = timestamp.slice(0, 10);
+              return <div key={String(id || index)}>
+                {date && date !== String(history[index - 1]?.timestamp || "").slice(0, 10) && <div className="messages-date">{date}</div>}
+                <div className="messages-row" data-outgoing={outgoing}>
+                  <LazyAvatar src={avatar} label={sender} className="messages-avatar size-8" />
+                  <div className="messages-body">
+                    <div className="messages-meta">
+                      <span className="truncate" title={sender}>{sender}</span>
+                      {senderId && senderId !== sender && <span>QQ {senderId}</span>}
+                      <time title={timestamp}>{timestamp.slice(11) || timestamp}</time>
+                    </div>
+                    <div className="messages-text">
+                      <div className="messages-bubble" data-recalled={Boolean(message.recalled)}><MessageContent message={message} /></div>
+                      <MessageActions message={message} recalling={Boolean(recallStatus[String(id)])}
+                        onQuote={() => { updateDraft({ quote: message }); requestAnimationFrame(() => draftRef.current?.focus()); }}
+                        onRecall={() => void recall(message)} onInspect={() => setRawMessage(message)} />
                     </div>
                   </div>
-                </div>;
-              }) : <div className="messages-placeholder grid h-full min-h-[320px] place-items-center"><Notice text={selected ? "暂无历史消息，可以直接发送新消息" : "选择一个好友或群开始查看消息"} /></div>}
-            </div>
-            <div className="space-y-2 border-t bg-background p-3">
-              {quotedMessage && <div className="flex min-w-0 items-center gap-2 rounded-md border border-primary/20 bg-primary/5 px-3 py-2 text-xs">
-                <Reply className="size-3.5 shrink-0 text-primary" />
-                <div className="min-w-0 flex-1"><p className="truncate font-medium text-primary">引用 {quotedMessage.is_self ? "我" : String(quotedMessage.nickname || messageSenderId(quotedMessage) || "该成员")}</p><p className="truncate text-muted-foreground">{quotedMessageSummary(quotedMessage)}</p></div>
-                <Button type="button" size="icon" variant="ghost" className="size-7 shrink-0" title="取消引用" onClick={() => setQuotedMessage(null)}><X className="size-3.5" /></Button>
-              </div>}
-              <div className="console-toolbar flex flex-wrap items-center gap-2">
-                <SelectBox value={messageType} onChange={(value) => setMessageType(value as "text" | "media")} className="w-full min-[360px]:w-[120px]"><option value="text">普通消息</option><option value="media">资源链接</option></SelectBox>
-                <label><input className="hidden" type="file" accept="image/*" disabled={!selected} onChange={(event) => setImage(event.target.files?.[0] || null)} /><Button asChild variant="outline" size="sm" className={!selected ? "pointer-events-none opacity-50" : ""}><span><FileImage className="size-4" />选择图片</span></Button></label>
-                {image && <span className="min-w-0 max-w-full flex-1 truncate text-xs text-muted-foreground sm:max-w-[240px]">{image.name}</span>}
-                {image && <Button size="sm" variant="ghost" className="text-destructive" onClick={() => setImage(null)}>移除</Button>}
+                </div>
+              </div>;
+            }) : historyLoading ? <Busy /> : historyError ? <div className="messages-empty">
+              <p>历史消息加载失败</p><Button variant="link" onClick={() => openChat(selected)}>重新加载</Button>
+            </div> : <div className="messages-empty"><MessageCircle size={26} /><p>暂无历史消息</p></div>}
+          </div>
+          <div className="messages-composer">
+            {quotedMessage && <div className="messages-attachment">
+              <Reply size={16} />
+              <div className="min-w-0 flex-1">
+                <p className="truncate font-medium">引用 {quotedMessage.is_self ? "我" : String(quotedMessage.nickname || messageSenderId(quotedMessage) || "该成员")}</p>
+                <p className="truncate text-muted-foreground">{quotedMessageSummary(quotedMessage)}</p>
               </div>
-              <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
-                <textarea className="min-h-[76px] min-w-0 flex-1 resize-y rounded-md border border-input bg-background px-3 py-2 text-sm outline-none placeholder:text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60" value={draft} disabled={!selected} onChange={(event) => setDraft(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void send(); } }} placeholder={selected ? messageType === "media" ? "输入图片、视频、语音或文件 URL；Enter 发送，Shift+Enter 换行" : "输入消息内容；Enter 发送，Shift+Enter 换行" : "请先选择好友或群"} />
-                <Button className="h-10 w-full sm:h-[76px] sm:w-[92px]" onClick={send} disabled={!selected || sending || (!draft.trim() && !image)}><Send className="size-4" />{sending ? "发送中" : "发送"}</Button>
-              </div>
+              <button type="button" className="messages-icon" title="取消引用" aria-label="取消引用" onClick={() => updateDraft({ quote: null })}><X size={16} /></button>
+            </div>}
+            {image && <div className="messages-attachment">
+              <FileImage size={16} /><span className="min-w-0 flex-1 truncate">{image.name}</span>
+              <button type="button" className="messages-icon" title="移除图片" aria-label="移除图片" onClick={() => updateDraft({ image: null })}><X size={16} /></button>
+            </div>}
+            <textarea ref={draftRef} aria-label="消息内容" value={draft} onChange={(event) => updateDraft({ text: event.target.value })}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+                  event.preventDefault();
+                  void send();
+                }
+              }} placeholder={messageType === "media" ? "输入图片、视频、语音或文件 URL" : "输入消息内容…"} />
+            <div className="messages-tools">
+              <select aria-label="消息类型" value={messageType} onChange={(event) => updateDraft({ type: event.target.value as ConversationDraft["type"] })}>
+                <option value="text">普通消息</option><option value="media">资源链接</option>
+              </select>
+              <input ref={imageInputRef} hidden type="file" accept="image/*" onChange={(event) => {
+                const file = event.target.files?.[0];
+                if (file) updateDraft({ image: file });
+                event.target.value = "";
+              }} />
+              <button type="button" className="messages-icon" title="选择图片" aria-label="选择图片" onClick={() => imageInputRef.current?.click()}><FileImage size={18} /></button>
+              <span className="messages-keyboard">Enter 发送，Shift + Enter 换行</span>
+              <Button onClick={send} disabled={sending || (!draft.trim() && !image)}><Send className="size-4" />{sending ? "发送中" : "发送"}</Button>
             </div>
           </div>
-        </div>
-      </CardContent>
-    </Card>
+        </>}
+      </Card>
+    </div>
     <Dialog open={Boolean(rawMessage)} onOpenChange={(open) => { if (!open) setRawMessage(null); }}>
       <DialogContent>
         <DialogTitle>原始消息内容</DialogTitle>

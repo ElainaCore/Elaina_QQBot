@@ -1,14 +1,22 @@
-import { useEffect, useMemo, useState } from "react";
-import { Boxes, ChevronRight, Code2, RefreshCw, Save, Settings2, Trash2, Upload, Users } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  Boxes, ChevronRight, CircleAlert, Code2, FileCode2, Plus, Puzzle, RefreshCw,
+  Save, Search, SearchX, Settings2, Terminal, Trash2, Upload, Users, X,
+} from "lucide-react";
 import { api, type ApiData } from "@/api";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useAppDialog } from "@/components/ui/app-dialog";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
+import { Sheet, SheetContent, SheetDescription, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
+import { ToggleSwitch } from "@/components/ui/toggle-switch";
 import { useToast } from "@/components/ui/toast";
-import { Busy, EditorBox, FeatureHeading, Notice, errorMessage } from "@/features/shared";
+import { Busy, EditorBox, Notice, errorMessage } from "@/features/shared";
+import "@/styles/plugins.css";
+
+type ExtensionKind = "plugin" | "module";
 
 type Editor = {
   path: string;
@@ -23,6 +31,26 @@ function fileKey(file: ApiData) {
   return name.endsWith(".py") ? name.slice(0, -3) : name;
 }
 
+function UploadButton({ kind, upload }: {
+  kind: ExtensionKind;
+  upload: (kind: ExtensionKind, file?: File) => void;
+}) {
+  const input = useRef<HTMLInputElement>(null);
+  const plugin = kind === "plugin";
+  return <>
+    <input
+      hidden ref={input} type="file" accept={plugin ? ".py,.zip" : ".zip"}
+      onChange={(event) => {
+        upload(kind, event.currentTarget.files?.[0]);
+        event.currentTarget.value = "";
+      }}
+    />
+    <Button size="sm" variant="outline" onClick={() => input.current?.click()}>
+      <Upload />{plugin ? "上传插件" : "上传模块"}
+    </Button>
+  </>;
+}
+
 export function PluginsPage() {
   const dialog = useAppDialog();
   const toast = useToast();
@@ -35,7 +63,8 @@ export function PluginsPage() {
   const [editor, setEditor] = useState<Editor>(null);
   const [search, setSearch] = useState("");
   const [fileView, setFileView] = useState<"main" | "all">("main");
-  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const [filter, setFilter] = useState<"all" | ExtensionKind>("all");
+  const [savingBinding, setSavingBinding] = useState(false);
   const visiblePlugins = useMemo(() => {
     const query = search.trim().toLowerCase();
     return plugins.filter((item) => !query || JSON.stringify(item).toLowerCase().includes(query));
@@ -48,7 +77,7 @@ export function PluginsPage() {
   const load = () => {
     setLoading(true);
     setLoadError("");
-    Promise.all([
+    return Promise.all([
       api<ApiData>("/api/plugins/scan-dirs"),
       api<ApiData>("/api/modules/scan"),
       api<ApiData>("/api/plugins/bots"),
@@ -63,7 +92,7 @@ export function PluginsPage() {
       .finally(() => setLoading(false));
   };
 
-  useEffect(load, []);
+  useEffect(() => { void load(); }, []);
 
   const toggle = async (kind: "plugin" | "module", item: ApiData, file?: ApiData) => {
     const name = String(kind === "plugin" ? item.directory : item.name);
@@ -176,55 +205,242 @@ export function PluginsPage() {
     const current = Array.isArray(bindings[key]) ? bindings[key] : [];
     const next = checked ? Array.from(new Set([...current, bot])) : current.filter((value) => value !== bot);
     const updated = { ...bindings, [key]: next };
-    setBindings(updated);
+    setSavingBinding(true);
     try {
       await api("/api/plugins/bots", { method: "POST", body: JSON.stringify({ plugin_bots: updated }) });
+      setBindings(updated);
       toast("机器人绑定已保存");
     } catch (error) {
       toast(errorMessage(error, "绑定保存失败"), { variant: "error" });
+    } finally {
+      setSavingBinding(false);
     }
   };
 
-  const toggleExpanded = (key: string) =>
-    setExpanded((current) => ({ ...current, [key]: !current[key] }));
-
   const pluginFiles = (plugin: ApiData) => {
-    const files = Array.isArray(plugin.files) ? plugin.files : [];
+    const files: ApiData[] = Array.isArray(plugin.files) ? plugin.files : [];
     if (fileView === "all") return files;
-    const entry = files.find((file: ApiData) => ["main.py", "index.py", "app.py"].includes(String(file.name || "")));
+    const entry = files.find((file) => file.name === "main.py") ||
+      files.find((file) => ["index.py", "app.py"].includes(file.name));
     return entry ? [entry] : files.slice(0, 1);
   };
 
-  return <section className="space-y-4 sm:space-y-6">
-    <FeatureHeading icon={Boxes} title="插件模块" detail="管理已加载的插件与模块" />
-    <Card><CardContent className="flex min-w-0 flex-wrap items-center gap-2 p-3 sm:p-4">
-      <Input className="min-w-0 flex-1 sm:w-[240px] sm:flex-none" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="搜索插件或模块..." />
-      <select value={fileView} onChange={(event) => setFileView(event.target.value as "main" | "all")} className="h-9 min-w-0 flex-1 rounded-md border border-border bg-background px-2 text-xs sm:w-auto sm:flex-none"><option value="main">仅显示主入口</option><option value="all">显示全部文件</option></select>
-      <div className="flex w-full flex-wrap gap-2 sm:ml-auto sm:w-auto"><Button size="sm" variant="outline" onClick={createPlugin}>新建插件</Button><label><input className="hidden" type="file" accept=".py,.zip" onChange={(event) => { upload("plugin", event.target.files?.[0]); event.currentTarget.value = ""; }} /><Button asChild size="sm" variant="outline"><span><Upload className="size-3.5" />上传插件</span></Button></label><label><input className="hidden" type="file" accept=".zip" onChange={(event) => { upload("module", event.target.files?.[0]); event.currentTarget.value = ""; }} /><Button asChild size="sm" variant="outline"><span><Upload className="size-3.5" />上传模块</span></Button></label><Button size="sm" variant="outline" onClick={load}><RefreshCw className="size-3.5" />刷新</Button></div>
-    </CardContent></Card>
-    {loadError && <Notice text={loadError} error />}
-    {loading ? <Busy /> : <Card className="min-w-0 overflow-hidden"><CardHeader className="border-b py-3 sm:py-4"><CardTitle className="text-sm">已安装扩展 <span className="ml-1 text-xs font-normal text-muted-foreground">{visiblePlugins.length + visibleModules.length} 个</span></CardTitle><CardDescription>插件和模块统一显示，点击条目查看文件、配置与运行状态</CardDescription></CardHeader><CardContent className="p-0">
-      {visiblePlugins.map((plugin, index) => {
-        const name = String(plugin.directory || index); const key = "p_" + name; const isOpen = Boolean(expanded[key]); const files = pluginFiles(plugin);
-        return <div key={name} className="border-b last:border-b-0"><div className="flex min-w-0 items-center gap-2 px-3 py-2.5 sm:px-4"><button type="button" onClick={() => toggleExpanded(key)} className="grid size-7 shrink-0 place-items-center rounded-md text-muted-foreground hover:bg-muted" aria-label={isOpen ? "收起插件" : "展开插件"}><ChevronRight className={isOpen ? "size-4 rotate-90 transition-transform" : "size-4 transition-transform"} /></button><div className="grid size-8 shrink-0 place-items-center rounded-md bg-primary/10 text-primary"><Boxes className="size-4" /></div><div className="min-w-0 flex-1"><div className="flex min-w-0 flex-wrap items-center gap-1.5"><p className="min-w-0 truncate text-sm font-medium" title={String(plugin.meta?.name || name)}>{plugin.meta?.name || name}</p><Badge variant="outline">插件</Badge><Badge variant={plugin.enabled ? "success" : "secondary"}>{plugin.enabled ? "运行中" : "未启用"}</Badge>{plugin.is_system && <Badge variant="secondary">系统</Badge>}</div><p className="truncate text-xs text-muted-foreground" title={String(plugin.description || plugin.meta?.description || "插件")}>{plugin.description || plugin.meta?.description || "插件"}</p></div><div className="flex shrink-0 items-center gap-0.5"><Button size="icon-sm" variant="ghost" onClick={() => openPluginConfig(plugin)} aria-label="配置插件"><Settings2 className="size-3.5" /></Button><Button size="icon-sm" variant="ghost" onClick={() => reload(name)} aria-label="重载插件"><RefreshCw className="size-3.5" /></Button><Button size="sm" variant={plugin.enabled ? "outline" : "default"} onClick={() => toggle("plugin", plugin)}>{plugin.enabled ? "停用" : "启用"}</Button>{!plugin.is_system && <Button size="icon-sm" variant="ghost" className="text-destructive" onClick={() => uninstall(name, "plugin")} aria-label="卸载插件"><Trash2 className="size-3.5" /></Button>}</div></div>
-          {isOpen && <div className="space-y-2 bg-muted/20 px-4 pb-3 pt-3 pl-12 sm:pl-16">{bots.length > 0 && <div className="flex flex-wrap items-center gap-x-3 gap-y-1"><span className="flex items-center gap-1 text-xs text-muted-foreground"><Users className="size-3.5" />绑定机器人</span>{bots.map((bot) => <label key={bot} className="flex items-center gap-1 text-xs"><input type="checkbox" checked={(bindings[name] || []).includes(bot)} onChange={(event) => updateBinding(name, bot, event.target.checked)} />{bot}</label>)}</div>}{plugin.commands?.length ? <div className="flex flex-wrap gap-1 border-t pt-2">{plugin.commands.slice(0, 12).map((command: ApiData, commandIndex: number) => <Badge key={String(command.name || commandIndex)} variant="outline">{command.name || command.pattern || "命令"}</Badge>)}</div> : null}<div className="space-y-1 border-t pt-2">{files.map((file: ApiData) => { const fileBindingKey = name + "/" + fileKey(file); return <div key={String(file.path || file.name)} className="flex min-w-0 flex-wrap items-center gap-2 rounded-md px-2 py-1.5 hover:bg-muted/60"><span className="min-w-0 flex-1 truncate text-xs" title={String(file.name)}>{file.name}</span><div className="flex shrink-0 items-center gap-1">{bots.map((bot) => <label key={bot} className="flex items-center gap-1 text-[11px] text-muted-foreground"><input type="checkbox" checked={(bindings[fileBindingKey] || []).includes(bot)} onChange={(event) => updateBinding(fileBindingKey, bot, event.target.checked)} />{bot}</label>)}<Button size="sm" variant={file.enabled ? "outline" : "default"} onClick={() => toggle("plugin", plugin, file)}>{file.enabled ? "停用" : "启用"}</Button><Button size="icon-sm" variant="ghost" onClick={() => readSource(file)} aria-label="查看代码"><Code2 className="size-3.5" /></Button></div></div>; })}</div></div>}
-        </div>;
-      })}
-      {visibleModules.map((module, index) => {
-        const name = String(module.name || index); const key = "m_" + name; const isOpen = Boolean(expanded[key]); const enabled = Boolean(module.enabled || module.persist_enabled);
-        return <div key={name} className="border-b last:border-b-0"><div className="flex min-w-0 items-center gap-2 px-3 py-2.5 sm:px-4"><button type="button" onClick={() => toggleExpanded(key)} className="grid size-7 shrink-0 place-items-center rounded-md text-muted-foreground hover:bg-muted" aria-label={isOpen ? "收起模块" : "展开模块"}><ChevronRight className={isOpen ? "size-4 rotate-90 transition-transform" : "size-4 transition-transform"} /></button><div className="grid size-8 shrink-0 place-items-center rounded-md bg-primary/10 text-primary"><Boxes className="size-4" /></div><div className="min-w-0 flex-1"><div className="flex min-w-0 flex-wrap items-center gap-1.5"><p className="min-w-0 truncate text-sm font-medium">{module.display_name || name}</p><Badge variant="outline">模块</Badge><Badge variant={enabled ? "success" : "secondary"}>{enabled ? "运行中" : "未启用"}</Badge>{module.version && <span className="text-[11px] text-muted-foreground">v{module.version}</span>}</div><p className="truncate text-xs text-muted-foreground">{module.description || "模块"}</p></div><div className="flex shrink-0 items-center gap-0.5">{module.config_files?.[0] && <Button size="icon-sm" variant="ghost" onClick={() => readConfig(module.config_files[0])} aria-label="配置模块"><Settings2 className="size-3.5" /></Button>}<Button size="sm" variant={enabled ? "outline" : "default"} onClick={() => toggle("module", module)}>{enabled ? "停用" : "启用"}</Button><Button size="icon-sm" variant="ghost" className="text-destructive" onClick={() => uninstall(name, "module")} aria-label="卸载模块"><Trash2 className="size-3.5" /></Button></div></div>{isOpen && <div className="space-y-1 bg-muted/20 px-4 pb-3 pt-3 pl-12 sm:pl-16">{module.config_files?.length ? module.config_files.map((file: ApiData) => <button key={String(file.path || file.name)} type="button" onClick={() => readConfig(file)} className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs hover:bg-muted/60"><Settings2 className="size-3.5 text-muted-foreground" />{file.name}</button>) : <p className="text-xs text-muted-foreground">暂无配置文件</p>}</div>}</div>;
-      })}
-      {!visiblePlugins.length && !visibleModules.length && <div className="p-6"><Notice text="暂无匹配的插件或模块" /></div>}
-    </CardContent></Card>}
+  const botChoices = (key: string) => (
+    <div className="plugin-bot-choices">
+      {bots.map((bot) => (
+        <label key={bot}>
+          <input
+            type="checkbox"
+            checked={(bindings[key] || []).includes(bot)}
+            disabled={loading || savingBinding}
+            onChange={(event) => updateBinding(key, bot, event.target.checked)}
+          />
+          {bot}
+        </label>
+      ))}
+    </div>
+  );
 
-    <Dialog open={Boolean(editor)} onOpenChange={(open) => { if (!open) setEditor(null); }}>
-      <DialogContent className="max-w-[960px] sm:w-[min(94vw,960px)]">
-        {editor && <>
-          <div className="min-w-0 pr-7"><DialogTitle className="break-words">{editor.kind === "source" ? "查看代码" : "修改配置"} · {editor.name}</DialogTitle><DialogDescription className="mt-1 break-all">{editor.path} · {editor.format.toUpperCase()}</DialogDescription></div>
-          <EditorBox value={editor.content} onChange={(content) => setEditor({ ...editor, content })} rows={24} />
-          <div className="flex justify-end gap-2"><Button size="sm" variant="outline" onClick={() => setEditor(null)}>取消</Button><Button size="sm" onClick={saveEditor}><Save className="size-3.5" />保存</Button></div>
-        </>}
-      </DialogContent>
-    </Dialog>
-  </section>;
+  const pluginDetails = (plugin: ApiData, name: string) => <>
+    {bots.length > 0 && <section>
+      <h3><Users />绑定机器人</h3>
+      <p>未选择时允许所有机器人使用，单个文件可另行指定。</p>
+      {botChoices(name)}
+    </section>}
+    {plugin.commands?.length > 0 && <section>
+      <h3><Terminal />已注册命令</h3>
+      <div className="flex flex-wrap gap-1.5">
+        {plugin.commands.map((command: ApiData, index: number) => (
+          <Badge key={index} variant="secondary">{command.name || command.pattern || "命令"}</Badge>
+        ))}
+      </div>
+    </section>}
+    <section>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3><FileCode2 />插件文件</h3>
+        <select aria-label="显示插件文件" value={fileView}
+          onChange={(event) => setFileView(event.target.value as "main" | "all")}>
+          <option value="main">仅显示主入口</option>
+          <option value="all">显示全部文件</option>
+        </select>
+      </div>
+      {pluginFiles(plugin).map((file) => (
+        <div className="plugin-file" key={String(file.path || file.name)}>
+          <div className="flex min-w-0 items-center gap-3">
+            <Button className="min-w-0 flex-1 justify-start px-1" variant="ghost" size="sm" onClick={() => readSource(file)} title="查看代码">
+              <Code2 className="text-primary" /><span className="truncate">{file.name}</span>
+            </Button>
+            <ToggleSwitch value={Boolean(file.enabled)} disabled={loading}
+              onChange={() => toggle("plugin", plugin, file)} ariaLabel={file.name + " 启用状态"} />
+          </div>
+          {bots.length > 0 && botChoices(name + "/" + fileKey(file))}
+        </div>
+      ))}
+      {!plugin.files?.length && <p>暂无插件文件</p>}
+    </section>
+  </>;
+
+  const moduleDetails = (item: ApiData) => (
+    <section>
+      <h3><Settings2 />配置文件</h3>
+      {item.config_files?.length ? item.config_files.map((file: ApiData) => (
+        <Button key={String(file.path || file.name)} variant="outline" onClick={() => readConfig(file)}>
+          <span className="min-w-0 flex-1 truncate text-left">{file.name}</span>
+          <span className="text-xs uppercase text-muted-foreground">{file.format}</span>
+          <ChevronRight />
+        </Button>
+      )) : <p>暂无配置文件</p>}
+    </section>
+  );
+
+  const entry = (kind: ExtensionKind, item: ApiData) => {
+    const plugin = kind === "plugin";
+    const name = String(plugin ? item.directory : item.name);
+    const displayName = String((plugin ? item.meta?.name : item.display_name) || name);
+    const description = String(item.description || item.meta?.description || "");
+    const version = item.version || item.meta?.version;
+    const enabled = Boolean(item.enabled || item.persist_enabled);
+    const label = plugin ? "插件" : "模块";
+    const Icon = plugin ? Puzzle : Boxes;
+    const actions = (
+      <div className="plugin-actions">
+        {(plugin || item.config_files?.[0]) && (
+          <Button variant="ghost" size="icon-sm" title={"配置" + label} aria-label={"配置" + label}
+            onClick={() => plugin ? openPluginConfig(item) : readConfig(item.config_files[0])}>
+            <Settings2 />
+          </Button>
+        )}
+        {plugin && (
+          <Button variant="ghost" size="icon-sm" title="重载插件" aria-label="重载插件"
+            disabled={loading} onClick={() => reload(name)}>
+            <RefreshCw />
+          </Button>
+        )}
+        {!item.is_system && (
+          <Button variant="ghost" size="icon-sm" title={"卸载" + label} aria-label={"卸载" + label}
+            className="plugin-remove" disabled={loading} onClick={() => uninstall(name, kind)}>
+            <Trash2 />
+          </Button>
+        )}
+        <ToggleSwitch value={enabled} disabled={loading} onChange={() => toggle(kind, item)}
+          ariaLabel={displayName + " 启用状态"} />
+      </div>
+    );
+    const state = item.error ? "加载失败" : item.enabled ? "运行中" : enabled ? "已启用" : "未启用";
+    const status = <span className="plugin-status" data-state={item.error ? "error" : item.enabled ? "running" : "idle"}>{state}</span>;
+
+    return (
+      <Sheet key={kind + ":" + name}>
+        <div className="plugin-row">
+          <SheetTrigger className="plugin-inspect" title={"查看" + label + "详情"}>
+            <span className="plugin-symbol" data-kind={kind}><Icon /></span>
+            <span className="min-w-0 flex-1">
+              <span className="flex min-w-0 items-center gap-2">
+                <strong className="truncate" title={displayName}>{displayName}</strong>
+                <span className="plugin-kind" data-kind={kind}>{item.is_system ? "系统插件" : label}</span>
+                {version && <span className="plugin-version truncate">v{version}</span>}
+              </span>
+              <span className="mt-1 block truncate text-xs text-muted-foreground" title={description}>
+                {description || (plugin ? "plugins/" : "modules/") + name}
+              </span>
+            </span>
+            {status}
+            <ChevronRight className="size-4 shrink-0 text-muted-foreground" />
+          </SheetTrigger>
+          {actions}
+        </div>
+        <SheetContent className="plugin-drawer sm:w-[min(92vw,32rem)]">
+          <header>
+            <span className="plugin-symbol" data-kind={kind}><Icon /></span>
+            <div className="min-w-0">
+              <SheetTitle>{displayName}</SheetTitle>
+              <SheetDescription>
+                {(plugin ? "plugins/" : "modules/") + name}{version ? " · v" + version : ""}
+              </SheetDescription>
+            </div>
+          </header>
+          <div className="plugin-drawer-body">
+            {description && <p>{description}</p>}
+            {item.error && <Notice text={String(item.error)} error />}
+            {plugin ? pluginDetails(item, name) : moduleDetails(item)}
+          </div>
+          <footer>{status}{actions}</footer>
+        </SheetContent>
+      </Sheet>
+    );
+  };
+
+  const filters = [
+    ["all", "全部", visiblePlugins.length + visibleModules.length],
+    ["plugin", "插件", visiblePlugins.length],
+    ["module", "模块", visibleModules.length],
+  ] as const;
+  const matches = filters.find(([id]) => id === filter)![2];
+  const filtered = Boolean(search.trim()) || filter !== "all";
+
+  return (
+    <section className="plugin-manager">
+      <Card className="overflow-hidden">
+        <div className="plugin-tools">
+          <div className="plugin-filters" role="group" aria-label="按扩展类型筛选">
+            {filters.map(([id, title, count]) => (
+              <button key={id} aria-pressed={filter === id} onClick={() => setFilter(id)}>
+                {title}<span>{count}</span>
+              </button>
+            ))}
+          </div>
+          <div className="plugin-search">
+            <Search aria-hidden="true" />
+            <Input aria-label="搜索插件或模块" value={search} onChange={(event) => setSearch(event.target.value)}
+              placeholder="搜索插件或模块" />
+            {search && <button aria-label="清空搜索" onClick={() => setSearch("")}><X /></button>}
+          </div>
+          <div className="plugin-imports">
+            <UploadButton kind="plugin" upload={upload} />
+            <UploadButton kind="module" upload={upload} />
+            <Button size="sm" onClick={createPlugin}><Plus />新建插件</Button>
+          </div>
+          <Button className="plugin-refresh" size="icon-sm" variant="outline" disabled={loading}
+            aria-label="刷新扩展列表" title="刷新" onClick={load}>
+            <RefreshCw className={loading ? "animate-spin" : ""} />
+          </Button>
+        </div>
+        {loadError && <div className="flex items-center gap-2 p-4 text-destructive" role="alert">
+          <CircleAlert className="size-4 shrink-0" /><Notice text={loadError} error />
+        </div>}
+        <div aria-busy={loading}>
+          {loading && !plugins.length && !modules.length && <Busy />}
+          {filter !== "module" && visiblePlugins.map((item) => entry("plugin", item))}
+          {filter !== "plugin" && visibleModules.map((item) => entry("module", item))}
+          {!loading && !loadError && !matches && (
+            <div className="plugin-empty" role="status">
+              {filtered ? <SearchX /> : <Boxes />}
+              <h3>{filtered ? "没有匹配的扩展" : "还没有安装扩展"}</h3>
+              {filtered ? <Button size="sm" variant="outline" onClick={() => { setSearch(""); setFilter("all"); }}>
+                清除筛选
+              </Button> : <p>上传插件或模块，也可以新建一个插件。</p>}
+            </div>
+          )}
+        </div>
+      </Card>
+
+      <Dialog open={Boolean(editor)} onOpenChange={(open) => { if (!open) setEditor(null); }}>
+        <DialogContent className="plugin-editor max-w-[960px] sm:w-[min(94vw,960px)]">
+          {editor && <>
+            <div className="min-w-0 pr-8">
+              <DialogTitle>{editor.kind === "source" ? "编辑代码" : "修改配置"} · {editor.name}</DialogTitle>
+              <DialogDescription className="mt-1 break-all text-xs">
+                {editor.path} · {editor.format.toUpperCase()}
+              </DialogDescription>
+            </div>
+            <EditorBox value={editor.content} onChange={(content) => setEditor({ ...editor, content })} rows={24} />
+            <div className="flex justify-end gap-2">
+              <Button size="sm" variant="outline" onClick={() => setEditor(null)}>取消</Button>
+              <Button size="sm" onClick={saveEditor}><Save />保存</Button>
+            </div>
+          </>}
+        </DialogContent>
+      </Dialog>
+    </section>
+  );
 }

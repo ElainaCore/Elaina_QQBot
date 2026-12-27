@@ -420,17 +420,17 @@ export function ConfigPage() {
         detail="可视化修改常用设置，或直接编辑完整 YAML；保存时自动备份"
       />
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex rounded-md border border-border bg-muted/40 p-1">
+        <div className="config-modes">
           <Button
             size="sm"
-            variant={mode === "visual" ? "default" : "ghost"}
+            variant="ghost" aria-pressed={mode === "visual"}
             onClick={() => setMode("visual")}
           >
             可视化
           </Button>
           <Button
             size="sm"
-            variant={mode === "yaml" ? "default" : "ghost"}
+            variant="ghost" aria-pressed={mode === "yaml"}
             onClick={() => setMode("yaml")}
           >
             YAML
@@ -916,7 +916,7 @@ export function ExtensionsPage({
         <Notice text={notice} error />
       ) : (
         selected
-          ? <iframe key={selectedKey} src={"/api/web-pages/" + encodeURIComponent(selectedKey)} title={String(selected.label || selected.title || selected.name || selected.key)} onLoad={handleFrameLoad} className="block h-full min-h-[420px] w-full max-w-full border-0 bg-background md:min-h-0" />
+          ? <iframe key={selectedKey} src={"/api/web-pages/" + encodeURIComponent(selectedKey)} title={String(selected.label || selected.title || selected.name || selected.key)} onLoad={handleFrameLoad} className="block h-full w-full border-0 bg-background" />
           : <div className="extension-empty"><div className="panel-empty text-center"><div className="extension-symbol">E</div><h2 className="mt-5 text-lg font-semibold">扩展工作空间</h2><p className="mt-2 text-sm text-muted-foreground">{pages.length ? "请在主侧边栏选择扩展页面" : "暂无插件自定义页面"}</p><p className="mt-2 text-xs text-muted-foreground">插件提供的管理页面会显示在这里</p></div></div>
       )}
     </section>

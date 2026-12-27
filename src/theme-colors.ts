@@ -1,4 +1,5 @@
 export const COLOR_THEMES = {
+  ocean: { name: "晴空蓝", accent: "#386de8", foreground: "#ffffff" },
   petal: { name: "柔雾粉", accent: "#cf4268", foreground: "#ffffff" },
   discord: { name: "清新蓝", accent: "#3b7bf7", foreground: "#ffffff" },
   dark: { name: "石墨灰", accent: "#2f6feb", foreground: "#ffffff" },
@@ -26,21 +27,13 @@ export type ColorThemeName = keyof typeof COLOR_THEMES;
 
 export function storedColorTheme(): ColorThemeName {
   const saved = window.localStorage.getItem("elainaqq_theme");
-  return saved && saved in COLOR_THEMES ? saved as ColorThemeName : "petal";
+  return saved && Object.hasOwn(COLOR_THEMES, saved) ? saved as ColorThemeName : "ocean";
 }
 
 export function applyColorTheme(name: ColorThemeName) {
-  const theme = COLOR_THEMES[name] || COLOR_THEMES.discord;
+  const theme = COLOR_THEMES[name] || COLOR_THEMES.ocean;
   const style = document.documentElement.style;
   document.documentElement.dataset.themeColor = name;
-  style.setProperty("--primary", theme.accent);
+  style.setProperty("--theme-color", theme.accent);
   style.setProperty("--primary-foreground", theme.foreground);
-  style.setProperty("--ring", theme.accent);
-  style.setProperty("--sidebar-primary", theme.accent);
-  style.setProperty("--sidebar-primary-foreground", theme.foreground);
-  style.setProperty("--accent", "color-mix(in oklab, " + theme.accent + " 13%, var(--background))");
-  style.setProperty("--accent-foreground", "color-mix(in oklab, " + theme.accent + " 72%, var(--foreground))");
-  style.setProperty("--sidebar-accent", "color-mix(in oklab, " + theme.accent + " 12%, var(--sidebar))");
-  style.setProperty("--sidebar-accent-foreground", "color-mix(in oklab, " + theme.accent + " 72%, var(--sidebar-foreground))");
-  style.setProperty("--log-info", theme.accent);
 }

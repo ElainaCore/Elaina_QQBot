@@ -1,0 +1,97 @@
+.message-markdown {
+  min-width: 0;
+  max-width: 100%;
+  font: inherit;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.7;
+}
+div.message-markdown:not(:first-child) { margin-top: .5em; }
+div.message-markdown:not(:last-child) { margin-bottom: .5em; }
+.message-markdown :is(h1, h2, h3, h4, h5, h6) {
+  margin-block: .9em .3em;
+  line-height: 1.4;
+  font-size: 1em;
+  font-weight: 700;
+}
+.message-markdown h1 { font-size: 1.45em; }
+.message-markdown h2 { font-size: 1.28em; }
+.message-markdown h3 { font-size: 1.13em; }
+.message-markdown :is(p, ol, ul, blockquote, pre, hr, .qq-table) { margin-block: .6em; }
+.message-markdown :is(ol, ul) { padding-left: 1.55em; }
+.message-markdown ol { list-style: decimal; }
+.message-markdown ul { list-style: disc; }
+.message-markdown li :is(ol, ul) { margin-block: 0; }
+.message-markdown li:has(> input[type="checkbox"]) { list-style-type: none; }
+.message-markdown input[type="checkbox"] { margin-right: .5em; accent-color: var(--primary); }
+.message-markdown blockquote {
+  border-left: 3px solid var(--primary);
+  padding: .35em .85em;
+  border-radius: 0 7px 7px 0;
+  color: color-mix(in srgb, var(--foreground) 72%, var(--muted-foreground));
+  background: color-mix(in srgb, var(--primary) 7%, transparent);
+}
+.message-markdown hr { border-color: var(--border); }
+.message-markdown strong { font-weight: 700; }
+.message-markdown a {
+  color: color-mix(in srgb, var(--primary) 85%, var(--foreground));
+  text-decoration: underline;
+  text-underline-offset: .18em;
+}
+.message-markdown img {
+  display: inline-block;
+  max-width: min(100%, 460px);
+  max-height: min(45dvh, 420px);
+  height: auto;
+  object-fit: contain;
+  border-radius: 8px;
+  vertical-align: middle;
+}
+.message-markdown .qq-image-alt { color: var(--muted-foreground); }
+.qq-mention, .message-markdown .qq-command {
+  color: color-mix(in srgb, var(--primary) 86%, var(--foreground));
+  background: color-mix(in srgb, var(--primary) 10%, transparent);
+  padding: .08em .3em;
+  border-radius: .35em;
+  font-weight: 550;
+}
+.message-markdown code {
+  font-family: var(--font-mono, monospace);
+  font-size: .92em;
+}
+.message-markdown > code,
+.message-markdown :not(pre) > code {
+  padding: .12em .32em;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--foreground) 7%, transparent);
+}
+.message-markdown :is(pre, .qq-table) {
+  max-width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+}
+.message-markdown pre {
+  padding: .75em 1em;
+  color: var(--foreground);
+  background: var(--background);
+  white-space: pre;
+  line-height: 1.55;
+  tab-size: 4;
+}
+.message-markdown table { width: 100%; font-size: .95em; background: var(--card); border-collapse: collapse; }
+.message-markdown :is(th, td) { min-width: 5em; max-width: 25em; padding: .35em .7em; }
+.message-markdown :is(th, td) + :is(th, td) { border-left: 1px solid var(--border); }
+.message-markdown tbody tr { border-top: 1px solid var(--border); }
+.message-markdown :first-child { margin-top: 0; }
+.message-markdown :last-child { margin-bottom: 0; }
+.dark .message-markdown a,
+.dark .qq-mention,
+.dark .message-markdown .qq-command {
+  color: color-mix(in srgb, var(--primary) 56%, var(--foreground));
+}
+@media (max-width: 500px) {
+  .message-markdown :is(th, td) { min-width: 4.25em; padding-inline: .42em; }
+  .message-markdown .qq-table table { font-size: 12px; }
+  .message-markdown .qq-table :is(th, td):first-child { min-width: 5em; }
+}

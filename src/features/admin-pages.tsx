@@ -24,6 +24,7 @@ import {
 import { Busy, FeatureHeading, Notice, errorMessage } from "@/features/shared";
 import { cn } from "@/lib/utils";
 import { Logo } from "@/App";
+import { MessageContent } from "@/features/social-pages";
 import { JsonTree } from "@/components/ui/json-tree";
 import { useAppDialog } from "@/components/ui/app-dialog";
 import { useToast } from "@/components/ui/toast";
@@ -60,6 +61,7 @@ function mergeLogRows(current: ApiData[], incoming: ApiData[], limit = 500) {
 
 function LogRow({ row, tab }: { row: ApiData; tab: string }) {
   const isMessage = tab === "message";
+  const [open, setOpen] = useState(false);
   const outgoing = row.direction === "send";
   const senderQq = String(
     row.sender_qq ||
@@ -77,21 +79,8 @@ function LogRow({ row, tab }: { row: ApiData; tab: string }) {
   const title = isMessage
     ? [outgoing ? "发送" : "接收", location, row.group_id && senderLabel ? senderLabel : "", baseTitle].filter(Boolean).join(" · ")
     : [row.type_label || row.event_type, location, row.content].filter(Boolean).join(" · ") || baseTitle;
-  const tone =
-    tab === "error"
-      ? "border-red-200/70 bg-red-50/40"
-      : tab === "message"
-        ? "border-sky-200/70 bg-sky-50/30"
-        : tab === "lifecycle"
-          ? "border-violet-200/70 bg-violet-50/30"
-          : "border-border/60 bg-card";
   return (
-    <details
-      className={cn(
-        "group rounded-lg border p-3 transition-colors open:shadow-sm",
-        tone,
-      )}
-    >
+    <details className="log-row group" data-type={tab} onToggle={event => setOpen(event.currentTarget.open)}>
       <summary className="flex cursor-pointer list-none flex-wrap items-start gap-2 sm:flex-nowrap sm:gap-3 [&::-webkit-details-marker]:hidden">
         <ChevronDown className="mt-0.5 size-4 shrink-0 text-muted-foreground transition-transform group-open:rotate-180" />
         {isMessage && (outgoing ? <ArrowUpRight className="mt-0.5 size-4 shrink-0 text-sky-600" /> : <ArrowDownLeft className="mt-0.5 size-4 shrink-0 text-emerald-600" />)}
@@ -116,7 +105,10 @@ function LogRow({ row, tab }: { row: ApiData; tab: string }) {
           {row.group_id && senderLabel && <span>发送者：{senderLabel}</span>}
           {!row.group_id && row.user_id && <span>好友 QQ：{String(row.user_id)}</span>}
         </div>
-        <JsonTree data={responseValue(row)} maxHeight="18rem" />
+        {isMessage && open && (
+          <div className="log-message-preview"><MessageContent message={row} /></div>
+        )}
+        {open && <JsonTree data={responseValue(row)} maxHeight="18rem" />}
       </div>
     </details>
   );
@@ -289,44 +281,47 @@ export function LogsPage() {
         detail="消息、事件、框架、错误与登录记录"
       />
       {loadError && <Notice text={loadError} error />}
-      <div className="console-toolbar flex flex-wrap items-center gap-2">
-        {logTypes.map((item) => {
-          const count =
-            item.id === "login"
-              ? loginRows.length
-              : Array.isArray(data[item.id])
-                ? data[item.id].length
-                : 0;
-          return (
-            <Button
-              key={item.id}
-              size="sm"
-              variant={tab === item.id ? "default" : "outline"}
-              onClick={() => setTab(item.id)}
-            >
-              {item.label}
-              <Badge
-                variant={
-                  item.id === "error"
-                    ? "destructive"
-                    : tab === item.id
-                      ? "outline"
-                      : "secondary"
-                }
+      <div className="console-toolbar logs-tools flex flex-wrap items-center gap-2">
+        <div className="log-filters">
+          {logTypes.map((item) => {
+            const count =
+              item.id === "login"
+                ? loginRows.length
+                : Array.isArray(data[item.id])
+                  ? data[item.id].length
+                  : 0;
+            return (
+              <Button
+                key={item.id}
+                size="sm"
+                variant="ghost"
+                aria-pressed={tab === item.id}
+                onClick={() => setTab(item.id)}
               >
-                {count}
-              </Badge>
-              {item.id === "login" && login.stats?.banned ? (
-                <Badge variant="destructive">{login.stats.banned} 限制</Badge>
-              ) : null}
-            </Button>
-          );
-        })}
+                {item.label}
+                <Badge
+                  variant={
+                    item.id === "error"
+                      ? "destructive"
+                      : tab === item.id
+                        ? "outline"
+                        : "secondary"
+                  }
+                >
+                  {count}
+                </Badge>
+                {item.id === "login" && login.stats?.banned ? (
+                  <Badge variant="destructive">{login.stats.banned} 限制</Badge>
+                ) : null}
+              </Button>
+            );
+          })}
+        </div>
         <Button size="sm" variant="ghost" onClick={load}>
           <RefreshCw className="size-3.5" />
           刷新
         </Button>
-        <label className="flex w-full items-center gap-2 text-xs text-muted-foreground sm:ml-auto sm:w-auto">
+        <label className="ml-auto flex items-center gap-2 text-xs text-muted-foreground">
           <input type="checkbox" checked={autoScroll} onChange={(event) => setAutoScroll(event.target.checked)} />
           自动滚动
         </label>
@@ -406,7 +401,7 @@ export function LogsPage() {
               <Notice text="暂无登录记录" />
             )
           ) : rows.length ? (
-            <div ref={logContainerRef} className="logs-viewport max-h-[min(680px,68vh)] space-y-2 overflow-auto pr-1">
+            <div ref={logContainerRef} className="logs-viewport">
               {rows.map((row: ApiData, index: number) => (
                 <LogRow
                   key={String(row.id || index) + String(row.timestamp)}
