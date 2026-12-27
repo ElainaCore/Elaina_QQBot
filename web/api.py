@@ -39,6 +39,7 @@ def get_routes() -> list:
         web.post('/api/auth/logout', _(handle_auth_logout)),
         web.get('/api/auth/check', _(handle_auth_check)),
         web.get('/api/auth/password-status', _(handle_password_status)),
+        web.post('/api/auth/change-password', _(handle_change_password)),
         # ── 机器人 ──
         web.get('/api/bots', _(bots.handle_get_bots)),
         web.post('/api/bots/toggle', _(bots.handle_toggle_bot)),
@@ -277,6 +278,33 @@ async def handle_auth_check(request: web.Request):
 
 
 _WEAK_PASSWORDS = frozenset({'admin', '123456', 'password', 'admin123', '12345678'})
+
+
+async def handle_change_password(request: web.Request):
+    """校验当前密码后更新面板登录密码。"""
+    body = await json_body(request)
+    old_password = str(body.get('old_password', ''))
+    new_password = str(body.get('new_password', ''))
+    if len(old_password) > 1024 or len(new_password) > 1024:
+        return error('密码长度不能超过 1024 个字符', status=400)
+    if len(new_password) < 8:
+        return error('新密码至少需要 8 个字符', status=400)
+    if new_password == old_password:
+        return error('新密码不能与当前密码相同', status=400)
+
+    from core.foundation.config import cfg
+
+    admin_pwd = str(cfg.get('settings', 'web.admin_password', '') or '')
+    if not admin_pwd:
+        return error('未配置管理员密码', status=500)
+    if not await asyncio.to_thread(auth.verify_password, old_password, admin_pwd):
+        return error('当前密码不正确', status=401)
+    if await asyncio.to_thread(auth.verify_password, new_password, admin_pwd):
+        return error('新密码不能与当前密码相同', status=400)
+
+    hashed = await asyncio.to_thread(auth.hash_password, new_password)
+    cfg.set_value('settings', 'web.admin_password', hashed)
+    return ok(message='登录密码已更新')
 
 
 async def handle_password_status(request: web.Request):

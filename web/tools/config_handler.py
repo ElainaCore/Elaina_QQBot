@@ -42,12 +42,16 @@ def _public_settings(parsed: dict) -> dict:
         result['embedded_qq'] = embedded = {}
     embedded.setdefault('self_message_enabled', True)
     embedded.setdefault('windows_hook_launch', False)
+    message = result.setdefault('message', {})
+    if not isinstance(message, dict):
+        result['message'] = message = {}
+    message.setdefault('recent_contact_enabled', True)
     return result
 
 
 def _set_path(target: dict, path: str, value):
     parts = [part for part in str(path).split('.') if part]
-    if len(parts) != 2 or parts[0] not in {'server', 'web', 'owner', 'embedded_qq', 'logging', 'pip'}:
+    if len(parts) != 2 or parts[0] not in {'server', 'web', 'owner', 'embedded_qq', 'message', 'logging', 'pip'}:
         raise ValueError(f'不允许修改配置项: {path}')
     section, key = parts
     target.setdefault(section, {})
@@ -58,6 +62,7 @@ def _set_path(target: dict, path: str, value):
         'web': {'trust_forwarded_headers', 'trusted_proxies', 'framework_name', 'favicon_url'},
         'owner': {'ids'},
         'embedded_qq': {'enabled', 'bridge_port_start', 'command', 'qq_path', 'windows_hook_launch', 'packet_backend', 'packet_verbose', 'packet_o3_hook', 'data_dir', 'headless', 'single_process', 'rss_target_mb', 'swap_reclaim', 'self_message_enabled'},
+        'message': {'recent_contact_enabled'},
         'logging': {'dir', 'insert_interval', 'max_batch_size', 'max_queue_entries', 'retention_days', 'wal_mode'},
         'pip': {'auto_install', 'mirror'},
     }
@@ -74,6 +79,7 @@ def _set_path(target: dict, path: str, value):
         ('embedded_qq', 'swap_reclaim'),
         ('embedded_qq', 'self_message_enabled'),
         ('embedded_qq', 'windows_hook_launch'),
+        ('message', 'recent_contact_enabled'),
         ('logging', 'wal_mode'),
         ('pip', 'auto_install'),
     }

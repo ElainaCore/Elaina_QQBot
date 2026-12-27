@@ -368,6 +368,10 @@ async def _fetch_chats(chat_type, bot_qq=''):
     api = _api()
 
     async def get_recent():
+        from core.foundation.config import cfg
+
+        if not bool(cfg.get('settings', 'message.recent_contact_enabled', True)):
+            return None
         try:
             return await api.get_recent_contact(count=100, self_id=bot_qq)
         except Exception:

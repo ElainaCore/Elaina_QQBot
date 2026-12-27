@@ -12,6 +12,10 @@ web:
   framework_name: "ElainaQQ"              # 产品名称
   favicon_url: ""                          # 网页图标 URL
 
+# 消息接口
+message:
+  recent_contact_enabled: true             # 聊天列表是否调用 QQ 原生 get_recent_contact；当前 QQ 版本不支持该接口时可关闭
+
 # 主人配置
 owner:
   ids:                                     # 主人 QQ 号列表
