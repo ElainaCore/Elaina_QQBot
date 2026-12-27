@@ -11,13 +11,12 @@ from aiohttp import web
 from core.foundation.config import cfg
 from core.foundation.logging import SYSTEM, get_logger
 from core.foundation.tasks import invoke_callback
-from core.protocols.onebot.connection import ConnType, close_websockets, iter_ws_events
-from core.protocols.onebot.contract import Channel
+from core.protocols.onebot.connection import MAX_ONEBOT_EVENT_SIZE, ConnType, close_websockets, iter_ws_events
+from core.protocols.onebot.contract import FIELD_ALIASES, Channel, first_field
 
 log = get_logger(SYSTEM, 'HTTP')
 
 _MAX_REQUEST_SIZE = 132 * 1024 * 1024
-_MAX_ONEBOT_EVENT_SIZE = 32 * 1024 * 1024
 
 
 def _local_port(request: web.Request):
@@ -65,7 +64,7 @@ class HttpServer:
     def init_app(self):
         """初始化 aiohttp 应用"""
         self._app = web.Application(
-            middlewares=[self._metrics_middleware],
+            middlewares=[self._metrics_middleware, self._onebot_fallback],
             client_max_size=_MAX_REQUEST_SIZE,
         )
 
@@ -82,6 +81,18 @@ class HttpServer:
 
         # 健康检查
         self._app.router.add_get('/health', self._handle_health)
+
+    @web.middleware
+    async def _onebot_fallback(self, request: web.Request, handler):
+        """主端口的自定义路径跟随热重载；已有 Web、插件和健康检查路由优先。"""
+        if request.method in ('GET', 'POST') and isinstance(request.match_info.http_exception, (web.HTTPNotFound, web.HTTPMethodNotAllowed)):
+            manager = getattr(self._app_instance, 'connection_manager', None)
+            kind = ConnType.WS_REVERSE if request.method == 'GET' else ConnType.HTTP_SERVER
+            if manager and manager.server_connection_enabled(kind, _local_port(request), request.path, main_only=True):
+                if kind == ConnType.WS_REVERSE:
+                    return await self._handle_onebot_ws(request)
+                return await self._handle_onebot_http(request)
+        return await handler(request)
 
     @web.middleware
     async def _metrics_middleware(self, request: web.Request, handler):
@@ -189,12 +200,12 @@ class HttpServer:
         if not adapter.expected_http_secret(port, path) and not _is_loopback_peer(request.remote):
             return web.Response(status=401, text='非本机 OneBot HTTP 接入必须配置签名密钥')
 
-        if request.content_length and request.content_length > _MAX_ONEBOT_EVENT_SIZE:
+        if request.content_length and request.content_length > MAX_ONEBOT_EVENT_SIZE:
             return web.Response(status=413, text='OneBot 事件过大')
         # 分块上传和压缩请求不能仅依赖 Content-Length。
         body = bytearray()
         async for chunk in request.content.iter_chunked(256 * 1024):
-            if len(body) + len(chunk) > _MAX_ONEBOT_EVENT_SIZE:
+            if len(body) + len(chunk) > MAX_ONEBOT_EVENT_SIZE:
                 return web.Response(status=413, text='OneBot 事件过大')
             body.extend(chunk)
         if not body:
@@ -232,13 +243,13 @@ class HttpServer:
         if not valid:
             return web.Response(status=401, text=error or 'Unauthorized')
 
-        ws = web.WebSocketResponse(max_msg_size=_MAX_ONEBOT_EVENT_SIZE)
+        ws = web.WebSocketResponse(max_msg_size=MAX_ONEBOT_EVENT_SIZE)
         await ws.prepare(request)
         if endpoints is not adapter.reverse_ws_tokens or not connection_manager.server_connection_enabled(ConnType.WS_REVERSE, port, path):
             await close_websockets((ws,))
             return ws
 
-        adapter.register_bot(self_id, ws)
+        connection_manager.register_reverse(self_id, ws, port, path)
         embedded_id = str(request.query.get('embedded_id') or '').strip()
         embedded = getattr(self._app_instance, 'embedded_qq', None)
         try:
@@ -248,20 +259,25 @@ class HttpServer:
             async for data in iter_ws_events(ws, adapter):
                 if adapter.get_bot_ws(self_id) is not ws:
                     break
-                reported = data.get('self_id') or data.get('selfId') or data.get('selfUin')
-                if reported and str(reported) != self_id:
-                    log.warning('反向 WS 账号与握手不符，已忽略事件: %s', self_id)
-                    continue
-                data['self_id'] = self_id
-                if not await self._app_instance.ingest_event(data, self_id, source=Channel.ONEBOT):
-                    log.warning('拒绝无效或无法入队的 OneBot WebSocket 事件: 机器人 %s', self_id)
+                await self._ingest_reverse(data, self_id)
+                del data
         finally:
-            removed = adapter.unregister_bot(self_id, ws)
+            removed = connection_manager.unregister_websocket(self_id, ws)
             if removed and embedded and embedded_id:
                 await embedded.on_onebot_disconnected(embedded_id, self_id)
             log.info(f'OneBot 断开: 机器人 {self_id}')
 
         return ws
+
+    async def _ingest_reverse(self, data: dict, self_id: str) -> None:
+        reported = first_field(data, 'self_id', *FIELD_ALIASES['self_id'])
+        if reported is not None and (isinstance(reported, bool) or not isinstance(reported, (str, int))):
+            return
+        if str(reported or '').strip() not in ('', '0', self_id):
+            log.warning('反向 WS 账号与握手不符，已忽略事件: %s', self_id)
+            return
+        data['self_id'] = self_id
+        await self._app_instance.ingest_event(data, self_id, source=Channel.ONEBOT, websocket=True)
 
     async def _handle_health(self, request: web.Request):
         return web.json_response({'status': 'ok'})

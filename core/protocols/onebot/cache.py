@@ -3,27 +3,29 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from copy import deepcopy
 from typing import Any
 
+from core.foundation.json_utils import estimate_json_bytes
 from core.protocols.onebot.contract import normalize_int
-
-
-def _sequence(payload: dict) -> int:
-    return normalize_int(payload.get('real_seq') or payload.get('message_seq') or payload.get('sequence'))
+from core.protocols.onebot.identity import explicit_message_sequence
 
 
 class MessageCache:
-    """提供按会话和序号读取的有界消息缓存。"""
+    """按条数和估算字节数淘汰最早写入的消息。"""
 
-    def __init__(self, limit: int = 2000) -> None:
+    def __init__(self, limit: int = 2000, *, max_bytes: int = 32 * 1024 * 1024) -> None:
         self._limit = max(1, int(limit))
-        self._items: OrderedDict[tuple[str, int], dict[str, Any]] = OrderedDict()
+        self._max_bytes = max(1, int(max_bytes))
+        self._bytes = 0
+        self._items: OrderedDict[tuple[str, int], tuple[dict[str, Any], int]] = OrderedDict()
         self._sequences: dict[tuple[str, int], set[int]] = {}
 
     def _forget(self, key: tuple[str, int]) -> None:
         scope, message_id = key
-        old = self._items.pop(key)
-        seq_key = scope, _sequence(old)
+        old, size = self._items.pop(key)
+        self._bytes -= size
+        seq_key = scope, explicit_message_sequence(old)
         ids = self._sequences.get(seq_key)
         if ids is not None:
             ids.discard(message_id)
@@ -38,10 +40,20 @@ class MessageCache:
         key = (scope, message_id)
         if key in self._items:
             self._forget(key)
-        self._items[key] = dict(payload)
-        if sequence := _sequence(payload):
+        # 复杂转发的容器遍历和复制也会占用事件循环，超过预算时跳过缓存。
+        size = estimate_json_bytes(payload, limit=self._max_bytes, max_items=32768)
+        if size > self._max_bytes:
+            return
+        # 消息段可由插件改写，缓存与读者都不应共享其嵌套容器。
+        try:
+            snapshot = deepcopy(payload)
+        except RecursionError:
+            return
+        self._items[key] = snapshot, size
+        self._bytes += size
+        if sequence := explicit_message_sequence(payload):
             self._sequences.setdefault((scope, sequence), set()).add(message_id)
-        while len(self._items) > self._limit:
+        while len(self._items) > self._limit or self._bytes > self._max_bytes:
             self._forget(next(iter(self._items)))
 
     def get(self, message_id: int, scope: str = '') -> dict[str, Any] | None:
@@ -50,7 +62,7 @@ class MessageCache:
             return None
         cached = self._items.get((str(scope), target))
         if cached is not None:
-            return dict(cached)
+            return deepcopy(cached[0])
         return self.by_sequence(target, scope)
 
     def by_sequence(self, sequence: int, scope: str = '') -> dict[str, Any] | None:
@@ -59,7 +71,7 @@ class MessageCache:
         ids = self._sequences.get((scope, sequence))
         if not ids or len(ids) != 1:
             return None
-        return dict(self._items[(scope, next(iter(ids)))])
+        return deepcopy(self._items[(scope, next(iter(ids)))][0])
 
     def __len__(self) -> int:
         return len(self._items)

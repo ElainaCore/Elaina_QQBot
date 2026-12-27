@@ -11,6 +11,7 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
+from core.protocols.onebot.contract import normalize_int
 from core.protocols.onebot.protocol import action_failed, normalize_action_response
 
 _HEX = re.compile(r'^(?:[0-9a-fA-F]{2})+$')
@@ -558,9 +559,29 @@ def packet_response_bytes(value: Any, depth: int = 0) -> bytes:
     raise ValueError('原始发包未返回可识别的响应正文')
 
 
+def normalize_packet_response(response: Any) -> dict[str, Any]:
+    """旧桥接可能在成功的控制通道回包中保留 QQNT 原始状态。"""
+    normalized = normalize_action_response(response)
+    if normalized['status'] != 'ok':
+        return normalized
+    for key in ('data', 'rsp', 'payload'):
+        native = normalized.get(key)
+        if not isinstance(native, dict):
+            continue
+        code = next((
+            normalize_int(native[field]) for field in ('retcode', 'retCode', 'code', 'errCode', 'result')
+            if isinstance(native.get(field), (int, float, str)) and str(native[field]).strip()
+        ), 0)
+        error = native.get('errMsg') or native.get('error') or native.get('errorMessage')
+        if code or error:
+            detail = error or native.get('retMsg') or native.get('message') or native.get('clientWording')
+            return action_failed(str(detail or normalized['message'] or f'QQ 原生接口失败 ({code})'), code)
+    return normalized
+
+
 def normalize_packet_action_response(response: Any, *, wait_response: bool) -> dict[str, Any]:
-    normalized = normalize_action_response(response, action='send_packet')
-    if normalized['status'] == 'failed':
+    normalized = normalize_packet_response(response)
+    if normalized['status'] != 'ok':
         return normalized
     if not wait_response:
         normalized['data'] = None

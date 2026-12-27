@@ -12,10 +12,10 @@ from core.foundation.logging import PLUGIN, get_logger
 from core.foundation.tasks import finish_before_cancel
 from core.plugins._dispatch import _DispatchMixin
 from core.plugins._loader import _LoaderMixin
-from core.plugins._plugin_bots import _PluginBotsMixin, _resolve_allowed_bots
+from core.plugins._plugin_bots import _PluginBotsMixin
 from core.plugins._watcher import _WatcherMixin
 from core.plugins.context import PluginContext, PluginInfo
-from core.protocols.onebot.api import set_api_interceptors
+from core.plugins.identity import plugin_switch_key
 from core.services.files import write_json
 
 log = get_logger(PLUGIN, '管理器')
@@ -37,26 +37,24 @@ class PluginManager(_LoaderMixin, _WatcherMixin, _DispatchMixin, _PluginBotsMixi
         # 分发索引桶 (按事件类型预分组, 避免每条事件遍历全部处理器)
         self._event_handlers: dict[str, tuple[dict[str, Any], ...]] = {}
         self._disabled_plugins: set[str] = set()
-        self._cooldowns: dict[tuple[str, ...], tuple[float, float]] = {}  # 处理器与会话标识映射到最近触发时间和冷却秒数
+        self._cooldowns: OrderedDict[tuple[str, ...], tuple[float, float]] = OrderedDict()
         self._last_cooldown_cleanup = 0.0
         self._lock = asyncio.Lock()
         self._config_lock = asyncio.Lock()
         self._preparing: asyncio.Task[None] | None = None
+        self._retiring: asyncio.Task[None] | None = None
         self._watcher_task = None
         self._watcher_running = False
         self._owner_ids: list[str] = []
         self._base_dir = os.path.dirname(self._dir)
-        self._plugin_bots = {}
+        self._set_bot_bindings({})
         self._bot_identity_matcher = None
         self._configuration_loaded = False
 
     def _allows_hook(self, ctx: PluginContext, file_name, identities) -> bool:
-        plugin = self._plugins.get(ctx.name)
-        if not plugin or plugin.ctx is not ctx or not plugin.enabled or ctx.name in self._disabled_plugins:
+        if not self._is_plugin_active(ctx, file_name):
             return False
-        if file_name and f'{ctx.name}/{file_name}' in self._disabled_plugins:
-            return False
-        allowed = _resolve_allowed_bots(self._plugin_bots, ctx.name, file_name)
+        allowed = self._allowed_bots(ctx.name, file_name)
         return allowed is None or all(self._allows_bot(allowed, str(value)) for value in identities if value is not None)
 
     def set_bot_identity_matcher(self, matcher) -> None:
@@ -100,9 +98,8 @@ class PluginManager(_LoaderMixin, _WatcherMixin, _DispatchMixin, _PluginBotsMixi
             key=lambda item: -item['priority'],
         )
         self._all_api_interceptors = sorted(api_intercepts, key=lambda item: -item['priority'])
-        self._apply_bot_bindings()
         self._build_dispatch_index()
-        set_api_interceptors(self._all_api_interceptors)
+        self._apply_bot_bindings()
 
     # ==================== 权限 ====================
 
@@ -115,14 +112,8 @@ class PluginManager(_LoaderMixin, _WatcherMixin, _DispatchMixin, _PluginBotsMixi
 
     # ==================== 管理接口 ====================
 
-    @staticmethod
-    def _plugin_key(name):
-        # 旧面板可能把入口保存为“目录/main”，需按整个插件处理。
-        folder, _, file = name.partition('/')
-        return folder if file in ('', 'main', 'main.py') else f"{folder}/{file.removesuffix('.py')}"
-
     async def _set_plugin_enabled(self, name, enabled):
-        key = self._plugin_key(name)
+        key = plugin_switch_key(name)
         async with self._config_lock:
             if self._closing:
                 raise RuntimeError('框架正在关闭')
@@ -154,7 +145,7 @@ class PluginManager(_LoaderMixin, _WatcherMixin, _DispatchMixin, _PluginBotsMixi
         return await self._set_plugin_enabled(name, False)
 
     def is_disabled(self, name: str) -> bool:
-        return self._plugin_key(name) in self._disabled_plugins
+        return plugin_switch_key(name) in self._disabled_plugins
 
     def get_disabled_plugins(self) -> set:
         return set(self._disabled_plugins)
@@ -192,6 +183,9 @@ class PluginManager(_LoaderMixin, _WatcherMixin, _DispatchMixin, _PluginBotsMixi
             self.stop_watcher()
             if self._preparing is not None and not self._preparing.cancelling():
                 self._preparing.cancel()
+            if self._retiring is not None and not self._retiring.done():
+                # 已启动的清理也受停机时限约束，避免重载一直占用管理锁。
+                self._retiring.get_loop().call_later(self._shutdown_hook_timeout, self._retiring.cancel)
 
     async def shutdown(self) -> None:
         """停止文件监视并等待各插件的卸载钩子。"""
@@ -253,7 +247,7 @@ class PluginManager(_LoaderMixin, _WatcherMixin, _DispatchMixin, _PluginBotsMixi
             with open(path, encoding='utf-8') as f:
                 data = json.load(f)
                 if isinstance(data, list):
-                    return {self._plugin_key(key) for key in data if isinstance(key, str)}
+                    return {plugin_switch_key(key) for key in data if isinstance(key, str)}
         except Exception as e:
             log.warning(f'加载禁用插件列表失败: {e}')
         return set()

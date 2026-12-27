@@ -1,6 +1,8 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
 
 // 应用 ID / QUA 与内置版本跟随 NapCat (napcat-core/external/appid.json)。
 // 表按平台分前缀: 9.9.* 为 Windows, 3.2.* 为 Linux, 6.9.* 为 macOS。
@@ -210,14 +212,7 @@ export function readAppidFromMajor(execPath, version) {
   }
   return "";
 }
-export function loadWrapper(execPath, version) {
-  if (globalThis.__ELAINAQQ_WRAPPER__) return globalThis.__ELAINAQQ_WRAPPER__;
-  const configuredWrapper = process.env["ELAINAQQ_WRAPPER_PATH"];
-  if (configuredWrapper) {
-    const mod2 = { exports: {} };
-    process.dlopen(mod2, configuredWrapper);
-    return mod2.exports;
-  }
+function resolveWrapperPath(execPath, version) {
   let appPath;
   if (os.platform() === "darwin") {
     appPath = path.resolve(path.dirname(execPath), "../Resources/app");
@@ -243,10 +238,23 @@ export function loadWrapper(execPath, version) {
   if (!fs.existsSync(wrapperPath)) {
     throw new Error(`wrapper.node 未找到: ${wrapperPath}`);
   }
-  const mod = { exports: {} };
-  process.dlopen(mod, wrapperPath);
-  process.env["ELAINAQQ_WRAPPER_PATH"] = wrapperPath;
-  return mod.exports;
+  return wrapperPath;
+}
+
+export function loadWrapper(execPath, version) {
+  if (globalThis.__ELAINAQQ_WRAPPER__) return globalThis.__ELAINAQQ_WRAPPER__;
+  const wrapperPath = process.env.ELAINAQQ_WRAPPER_PATH || resolveWrapperPath(execPath, version);
+  process.env.ELAINAQQ_WRAPPER_PATH = wrapperPath;
+  if (process.platform === "linux" && process.env.ELAINAQQ_HEADLESS_RUNTIME === "node") {
+    const addon = fileURLToPath(new URL(`../native/node/qq_register.linux.${process.arch}.node`, import.meta.url));
+    const { RTLD_NOW, RTLD_GLOBAL } = os.constants.dlopen;
+    process.dlopen({ exports: {} }, addon, RTLD_NOW | RTLD_GLOBAL);
+    const mod = { exports: {} };
+    process.dlopen(mod, wrapperPath);
+    return mod.exports;
+  }
+  // Electron 原入口与桥接使用同一份 CommonJS 模块缓存。
+  return createRequire(import.meta.url)(path.resolve(wrapperPath));
 }
 export function getDataPaths(wrapper) {
   const configuredDataPath = process.env["ELAINAQQ_DATA_DIR"];

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import json
 import logging
@@ -14,6 +13,9 @@ import stat
 import sys
 from pathlib import Path
 
+from core.foundation.atomic import atomic_write_text
+from core.foundation.config import cfg
+
 log = logging.getLogger('ElainaQQ.qq_launcher')
 
 _QQ_APPID_TABLE = (
@@ -22,6 +24,17 @@ _QQ_APPID_TABLE = (
 
 # 应用 ID / QUA 表按平台分前缀: 9.9.* 为 Windows, 3.2.* 为 Linux, 6.9.* 为 macOS。
 _PLATFORM_PREFIXES = {'win32': '9.9', 'linux': '3.2', 'darwin': '6.9'}
+
+
+def linux_runtime() -> str:
+    """自定义命令自行选择运行时，框架只管理默认启动器的回退顺序。"""
+    if cfg.get('settings', 'embedded_qq.command', ''):
+        return 'custom'
+    return str(cfg.get('settings', 'embedded_qq.linux_runtime', 'auto'))
+
+
+def find_node() -> str | None:
+    return shutil.which('node') or shutil.which('nodejs')
 
 
 class QQLauncher:
@@ -136,120 +149,36 @@ class QQLauncher:
         raise RuntimeError(f'内置 QQ 暂不支持 Linux 架构: {machine or "unknown"}')
 
     def install_loader(self) -> Path:
+        """在隔离副本中安装独立 Electron 入口，保留旧副本的原始入口备份。"""
         app_dir = self.app_dir()
         package_path = app_dir / 'package.json'
-        loader_name = 'elainaqq-loader.cjs'
-        loader_path = app_dir / loader_name
-        package_text = package_path.read_text(encoding='utf-8-sig')
-        package = json.loads(package_text)
-        backup = package_path.with_name('package.json.elainaqq-original')
-        original_main = package.get('main', '')
-        if original_main == f'./{loader_name}' and not backup.is_file():
-            raise RuntimeError('QQ 原始入口备份缺失，请重新安装客户端')
-        if original_main == f'./{loader_name}' and backup.is_file():
-            with contextlib.suppress(OSError, ValueError):
-                original_main = json.loads(backup.read_text(encoding='utf-8')).get(
-                    'main',
-                    original_main,
-                )
-        loader_text = (
-            "const path = require('path');\n"
-            "const { pathToFileURL } = require('url');\n"
-            'const entry = process.env.ELAINAQQ_BRIDGE_ENTRY;\n'
-            f'const originalMain = {json.dumps(str(original_main), ensure_ascii=False)};\n'
-            "const skipOriginalMain = process.env.ELAINAQQ_SKIP_QQ_UI === '1';\n"
-            'const originalDlopen = process.dlopen;\n'
-            'let bridgeStarted = false;\n'
-            'function startBridge(filename) {\n'
-            '  if (bridgeStarted || !entry) return;\n'
-            "  // 只有 QQ 主进程（无 --type= 参数）才启动 bridge\n"
-            "  if (process.argv.some((arg) => {\n"
-            "    const a = String(arg);\n"
-            "    return a.startsWith('--type=') || a.startsWith('--pcqq-platform-channel-handle') || a.startsWith('--loadapp');\n"
-            "  })) return;\n"
-            '  bridgeStarted = true;\n'
-            '  if (filename) process.env.ELAINAQQ_WRAPPER_PATH = filename;\n'
-            '  process.dlopen = originalDlopen;\n'
-            '  import(pathToFileURL(entry).href).catch((error) => {\n'
-            "    console.error('[ElainaQQ] 运行时加载失败:', error);\n"
-            '    // bridge 失败不能拖垮 QQ UI（Windows Hook 模式共用进程）\n'
-            '  });\n'
-            '}\n'
-            'const electronMod = require("electron");\n'
-            'const { app, session, ipcMain } = electronMod;\n'
-            'const grabPreloadPath = process.env.ELAINAQQ_GRAB_PRELOAD || "";\n'
-            'const grabNickName = process.env.ELAINAQQ_GRAB_NICKNAME || "";\n'
-            'if (grabPreloadPath && !process.argv.some((a) => String(a).startsWith("--type="))) {\n'
-            '  let grabConfigured = false;\n'
-            '  const applyPreload = (s) => {\n'
-            '    try {\n'
-            '      const list = (s.getPreloads && s.getPreloads()) || [];\n'
-            '      if (!list.includes(grabPreloadPath)) s.setPreloads(list.concat([grabPreloadPath]));\n'
-            '    } catch (e2) {}\n'
-            '  };\n'
-            '  const configureGrab = () => {\n'
-            '    if (grabConfigured) return;\n'
-            '    grabConfigured = true;\n'
-            '    try {\n'
-            '      if (session.defaultSession) applyPreload(session.defaultSession);\n'
-            '      app.on("session-created", (s) => applyPreload(s));\n'
-            '      app.on("web-contents-created", (_ev, wc) => { try { if (wc.session) applyPreload(wc.session); } catch (e3) {} });\n'
-            '      console.log("[ElainaQQ] grab preload installed:", grabPreloadPath);\n'
-            '    } catch (error) { console.error("[ElainaQQ] setPreload failed:", error); }\n'
-            '  };\n'
-            '  if (app.isReady()) configureGrab(); else app.whenReady().then(configureGrab);\n'
-            '  ipcMain.handle("elainaqq:whoami", (event) => ({ wcId: event.sender.id, nickName: grabNickName }));\n'
-            '  ipcMain.on("elainaqq:grab-log", (_event, text) => console.log("[ElainaQQ][grab]", text));\n'
-            '  const fs = require("fs");\n'
-            '  const grabLogPath = process.env.ELAINAQQ_GRAB_LOG || "";\n'
-            '  ipcMain.on("elainaqq:grab-file", (_event, text) => { try { if (grabLogPath) fs.appendFileSync(grabLogPath, String(text) + "\\n"); } catch (error) {} });\n'
-            '  const watchPath = grabLogPath.replace(/grab_result\\.jsonl$/, "grab_task.json");\n'
-            '  let lastTaskMtime = 0;\n'
-            '  const broadcastTask = (raw) => { try { const task = JSON.parse(raw); const ec = require("electron").webContents.getAllWebContents(); ec.forEach((wc) => { try { wc.send("elainaqq:grab-go", task); } catch (e4) {} }); } catch (e5) {} };\n'
-            '  let watching = false;\n'
-            '  const startWatch = () => { if (watching || !grabLogPath) return; watching = true; try { fs.watchFile(watchPath, { interval: 400 }, (curr, prev) => { try { if (curr.mtimeMs !== lastTaskMtime) { lastTaskMtime = curr.mtimeMs; broadcastTask(fs.readFileSync(watchPath, "utf-8")); } } catch (e6) {} }); console.log("[ElainaQQ] grab task watcher on:", watchPath); } catch (e7) {} };\n'
-            '  startWatch();\n'
-            '}\n'
-            'process.dlopen = function(module, filename, flags) {\n'
-            '  const result = flags === undefined\n'
-            '    ? originalDlopen(module, filename)\n'
-            '    : originalDlopen(module, filename, flags);\n'
-            "  if (!bridgeStarted && typeof filename === 'string' && filename.includes('wrapper.node')) {\n"
-            '    globalThis.__ELAINAQQ_WRAPPER__ = module.exports;\n'
-            '    startBridge(filename);\n'
-            '  }\n'
-            '  return result;\n'
-            '};\n'
-            'try {\n'
-            '  if (!skipOriginalMain && originalMain) require(path.resolve(__dirname, originalMain));\n'
-            "  if (!bridgeStarted) startBridge('');\n"
-            '} catch (error) {\n'
-            "  console.error('[ElainaQQ] QQ 主入口加载失败:', error);\n"
-            '  // 失败不设 exitCode，避免 QQ 整体退出\n'
-            '}\n'
-        )
-        if not loader_path.is_file() or loader_path.read_text(encoding='utf-8-sig') != loader_text:
-            loader_path.write_text(loader_text, encoding='utf-8')
-        grab_preload_src = Path(__file__).parents[1] / 'qq' / 'grab_preload.cjs'
-        if grab_preload_src.is_file():
-            grab_preload_dst = app_dir / 'elainaqq-grab-preload.cjs'
-            if not grab_preload_dst.is_file() or grab_preload_dst.read_text(encoding='utf-8') != grab_preload_src.read_text(encoding='utf-8'):
-                shutil.copyfile(grab_preload_src, grab_preload_dst)
-        expected_main = f'./{loader_name}'
-        if package.get('main') != expected_main:
-            if original_main and original_main != expected_main:
-                backup_package = dict(package)
-                backup_package['main'] = original_main
-                backup.write_text(
-                    json.dumps(backup_package, ensure_ascii=False, indent=2),
-                    encoding='utf-8',
-                )
-            package['main'] = expected_main
-            temporary = package_path.with_suffix('.elainaqq.tmp')
-            temporary.write_text(json.dumps(package, ensure_ascii=False, indent=2), encoding='utf-8')
-            os.replace(temporary, package_path)
+        backup = app_dir / 'package.json.elainaqq-original'
+        loader = app_dir / 'elainaqq-loader.cjs'
+        package = self._read_json(package_path)
+        entry = f'./{loader.name}'
+        installed = package.get('main') == entry
+        if installed:
+            if not backup.is_file():
+                raise RuntimeError('QQ 原始入口备份缺失，请重新安装客户端')
+            original = self._read_json(backup)
+            if original.get('main') == entry:
+                raise RuntimeError('QQ 原始入口备份指向加载器，请重新安装客户端')
+        else:
+            atomic_write_text(backup, json.dumps(package, ensure_ascii=False, indent=2))
+
+        for source, target in (
+            ('electron_loader.cjs', loader),
+            ('grab_preload.cjs', app_dir / 'elainaqq-grab-preload.cjs'),
+        ):
+            text = Path(__file__).with_name(source).read_text(encoding='utf-8')
+            if not target.is_file() or target.read_text(encoding='utf-8-sig') != text:
+                atomic_write_text(target, text)
+
+        if not installed:
+            package['main'] = entry
+            atomic_write_text(package_path, json.dumps(package, ensure_ascii=False, indent=2))
             log.info('已安装 QQ 内置加载器: %s', package_path)
-        return loader_path
+        return loader
 
     def _framework_root(self) -> Path:
         """框架仓库根目录（core/runtime/qq/launcher.py 向上三级）。"""
@@ -260,7 +189,39 @@ class QQLauncher:
         data_dir: Path,
         quick_login: str = '',
         display: str = '',
+        runtime: str = 'auto',
     ) -> list[str]:
+        if runtime in {'auto', 'builtin'}:
+            # QQ 的 Electron 主进程提供 Node.js 和原生符号，无需显示服务。
+            self.install_loader()
+            self.launch_env = {'ELAINAQQ_HEADLESS_RUNTIME': 'builtin'}
+            command = [str(self.executable), '--ozone-platform=headless', '--disable-gpu']
+            if hasattr(os, 'geteuid') and os.geteuid() == 0:
+                command.append('--no-sandbox')
+            command.append(f'--user-data-dir={data_dir / "chromium"}')
+        elif runtime == 'node':
+            node = find_node()
+            if not node:
+                raise RuntimeError('未找到 Node.js，请安装 Node.js 22 或 24 并确保框架可从 PATH 找到 node')
+            # 直接从只读安装目录加载原生模块，不复制客户端或写入 Electron 入口。
+            self.launch_env = {'ELAINAQQ_HEADLESS_RUNTIME': 'node'}
+            command = [os.path.abspath(node), str(self.bridge_entry)]
+        elif runtime == 'electron':
+            command = self._linux_electron_command(data_dir, display)
+        else:
+            raise ValueError(f'未知 Linux QQ 运行时: {runtime}')
+        app_dir = self.app_dir()
+        if runtime != 'electron' and (app_dir / 'wrapper.node').is_file():
+            self.launch_env['ELAINAQQ_WRAPPER_PATH'] = str(app_dir / 'wrapper.node')
+        version = self._read_json(app_dir / 'package.json').get('version')
+        if version:
+            self.launch_env['QQ_VERSION'] = str(version)
+        self.launch_env['QQ_PATH'] = str(self.executable)
+        if quick_login:
+            command.extend(('-q', quick_login))
+        return command
+
+    def _linux_electron_command(self, data_dir: Path, display: str) -> list[str]:
         display = display or os.environ.get('DISPLAY', '')
         self.install_loader()
         if display:
@@ -286,7 +247,7 @@ class QQLauncher:
         else:
             xvfb_run = shutil.which('xvfb-run')
             if not xvfb_run:
-                raise RuntimeError('Linux 无头运行需要 Xvfb，请先安装 xorg-x11-server-Xvfb 或 xvfb')
+                raise RuntimeError('Electron 兼容模式缺少显示服务，请安装 xvfb 或 xorg-x11-server-Xvfb')
             self.launch_env = {'ELAINAQQ_HEADLESS_RUNTIME': 'xvfb'}
             command = [
                 xvfb_run,
@@ -297,12 +258,6 @@ class QQLauncher:
                 '--no-sandbox',
             ]
         command.append(f'--user-data-dir={data_dir / "chromium"}')
-        version = self._read_json(self.app_dir() / 'package.json').get('version')
-        if version:
-            self.launch_env['QQ_VERSION'] = str(version)
-        self.launch_env['QQ_PATH'] = str(self.executable)
-        if quick_login:
-            command.extend(('-q', quick_login))
         return command
 
     def writable_runtime(self, runtime_root: Path, force_copy: bool = False) -> QQLauncher:
@@ -338,10 +293,10 @@ class QQLauncher:
                 raise RuntimeError(f'QQ 隔离目录不完整，请先移走目录再重试: {target_dir}')
             try:
                 shutil.copytree(self.executable.parent, target_dir, symlinks=True)
+                marker.write_text(json.dumps(source_state, ensure_ascii=False, indent=2), encoding='utf-8')
             except Exception:
                 shutil.rmtree(target_dir, ignore_errors=True)
                 raise
-            marker.write_text(json.dumps(source_state, ensure_ascii=False, indent=2), encoding='utf-8')
         launcher = QQLauncher(target_executable, self.bridge_entry)
         app_dir = launcher.app_dir()
         target_root = target_dir.resolve()
@@ -361,16 +316,16 @@ class QQLauncher:
         single_process: bool = False,
         quick_login: str = '',
         linux_display: str = '',
+        linux_runtime: str = 'auto',
     ) -> list[str]:
-        del single_process
         self.launch_env = {}
         if sys.platform.startswith('linux'):
-            return self._linux_command(data_dir, quick_login, linux_display)
+            return self._linux_command(data_dir, quick_login, linux_display, linux_runtime)
         if sys.platform == 'win32':
             version = self.validate_windows_version()
             self.launch_env = {'QQ_VERSION': version, 'QQ_PATH': str(self.executable)}
-            self.install_loader()
-            grab_preload = self.app_dir() / 'elainaqq-grab-preload.cjs'
+            loader = self.install_loader()
+            grab_preload = loader.with_name('elainaqq-grab-preload.cjs')
             if grab_preload.is_file() and os.environ.get('ELAINAQQ_GRAB_DISABLE') != '1':
                 self.launch_env['ELAINAQQ_GRAB_PRELOAD'] = str(grab_preload)
                 self.launch_env['ELAINAQQ_GRAB_NICKNAME'] = os.environ.get('ELAINAQQ_GRAB_NICKNAME', '')
@@ -379,6 +334,8 @@ class QQLauncher:
                 grab_log.parent.mkdir(parents=True, exist_ok=True)
                 self.launch_env['ELAINAQQ_GRAB_LOG'] = str(grab_log)
             args = [str(self.executable), '--user-data-dir', str(data_dir / 'chromium')]
+            if single_process:
+                args.append('--single-process')
         else:
             # macOS 等平台：Electron 入口同样走 user-data-dir 隔离。
             args = [str(self.executable), '--user-data-dir', str(data_dir / 'chromium')]

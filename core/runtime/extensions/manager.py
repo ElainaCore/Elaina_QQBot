@@ -287,14 +287,20 @@ class ModuleManager:
             info.ctx._close_hooks()
         module = info.module
         info.module = info.instance = info.ctx = None
+        caller = asyncio.current_task()
+        cancelling = caller.cancelling() if caller is not None else 0
         try:
             if module is not None:
                 teardown = _async_lifecycle(module, 'teardown_on_shutdown') if self._closing else None
                 teardown = teardown or _async_lifecycle(module, 'teardown')
-                await _run_lifecycle(teardown, timeout=3 if self._closing else _LIFECYCLE_TIMEOUT)
+                if teardown is not None:
+                    # 隔离清理函数的自取消，同时保留框架停机等外部取消。
+                    cleanup = _run_lifecycle(teardown, timeout=3 if self._closing else _LIFECYCLE_TIMEOUT)
+                    await asyncio.create_task(cleanup, name=f'module-teardown:{info.name}')
+                    if caller is not None and caller.cancelling() > cancelling:
+                        raise asyncio.CancelledError
         except asyncio.CancelledError:
-            task = asyncio.current_task()
-            if task is None or task.cancelling():
+            if caller is None or caller.cancelling() > cancelling:
                 raise
             log.warning('模块 [%s] 清理时子任务已取消', info.name)
         except Exception as error:

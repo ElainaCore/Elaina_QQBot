@@ -6,6 +6,8 @@ import path from 'path';
 import os from 'os';
 import dns from 'node:dns/promises';
 import net from 'node:net';
+import { pipeline } from 'node:stream/promises';
+import { setTimeout as delay } from 'node:timers/promises';
 import {
   BuddyListener,
   GlobalAdapter,
@@ -17,9 +19,10 @@ import {
   SessionDispatcherAdapter,
   SessionListener
 } from './session_adapters.mjs';
-import { IncomingMessageGate } from './message_gate.mjs';
+import { IncomingMessageGate, MessageDelivery } from './message_gate.mjs';
+import { compareMessages, pollGroupHistory } from './history_poll.mjs';
 import { extractInlineKeyboardButtons } from './inline_keyboard.mjs';
-import { nativeMessageKey, resolveReplyReference, toOneBotMessageId } from './message_identity.mjs';
+import { messageIdentity, messageSequence, nativeMessageKey, resolveReplyReference, toOneBotMessageId } from './message_identity.mjs';
 import { asOneBotBoolean, encodeOneBotCqMessage, normalizeOneBotMessage, oneBotTextSegment } from './onebot_message.mjs';
 import { createHeartbeatEvent, createLifecycleEvent, createOneBotEvent } from './onebot_event.mjs';
 import {
@@ -59,6 +62,7 @@ import {
   assertKnownOneBotAction,
   checkNativeResult,
   normalizeOneBotAction,
+  resolveOneBotSendTarget,
   requireNativeMethod
 } from './onebot_action_contract.mjs';
 
@@ -72,6 +76,19 @@ const VIDEO_FORMAT_BY_EXTENSION = Object.freeze({
 });
 
 const botUinMap = /* @__PURE__ */ new Map();
+const MAX_UPLOAD_STREAMS = 32;
+const MAX_UPLOAD_BYTES = 64 * 1024 * 1024;
+const MAX_MESSAGE_WORK = 2000;
+
+// 分块写入时同步计算摘要，不拼接第二份完整文件。
+function* uploadChunks(stream, hash) {
+  for (let index = 0; index < stream.totalChunks; index++) {
+    const chunk = stream.chunks.get(index);
+    if (!chunk) throw new OneBotActionError("文件流已重置", 1400, "upload_file_stream");
+    hash.update(chunk);
+    yield chunk;
+  }
+}
 
 function encodeProtoVarint(value) {
   let current = BigInt(value);
@@ -158,16 +175,42 @@ function normalizeQrData(data) {
   qrcodeBase64 = qrcodeBase64.replace(/^data:image\/[^;]+;base64,/i, "");
   return { qrcodeUrl, qrcodeBase64 };
 }
-function proxied(listener, _tag) {
+// 原生服务可缓存单个回调，必须在调用时检查所属会话。
+function proxied(listener, accepts) {
   return new Proxy(listener, {
     get(target, prop, receiver) {
-      if (typeof target[prop] === "undefined") {
-        return () => {
-        };
-      }
-      return Reflect.get(target, prop, receiver);
-    }
+      const callback = Reflect.get(target, prop, receiver);
+      if (prop === "then") return undefined;
+      if (callback === undefined) return () => {};
+      if (typeof callback !== "function") return callback;
+      return (...args) => {
+        if (accepts(prop)) return callback.apply(target, args);
+      };
+    },
   });
+}
+
+// QQNT 的 Promise 不一定支持取消。停止后立即结束等待，迟到的订阅单独撤销。
+function waitForSession(signal, operation, timeoutMs, label) {
+  let timer, abort;
+  const cancelled = new Promise((_, reject) => {
+    abort = () => reject(signal.reason);
+    if (signal.aborted) return abort();
+    signal.addEventListener("abort", abort, { once: true });
+    timer = setTimeout(() => reject(new Error(`${label}超时`)), timeoutMs);
+  });
+  return Promise.race([operation, cancelled]).finally(() => {
+    signal.removeEventListener("abort", abort);
+    clearTimeout(timer);
+  });
+}
+
+function releaseListener(remove) {
+  try {
+    Promise.resolve(remove()).catch((error) => console.error("[会话] 取消监听失败", error?.message || error));
+  } catch (error) {
+    console.error("[会话] 取消监听失败", error?.message || error);
+  }
 }
 
 // QQNT 的 onRecvMsg 在不同版本中分别传过数组、msgList 包装对象、Map
@@ -210,6 +253,31 @@ function normalizeIncomingMessageBatch(values) {
   return result;
 }
 
+// 只有当前会话的身份接口能省略登录标记。历史记录和缓存必须显式确认在线。
+function attachedAccount(value, requireLoginFlag = false) {
+  const info = value?.result && typeof value.result === "object" ? value.result : value?.data ?? value;
+  const flag = info?.isLogin ?? info?.isLoginStatus;
+  if ((requireLoginFlag || flag != null) && Number(flag) !== 1) return null;
+  const uin = String(info?.uin || info?.account || info?.mainAccount || "").trim();
+  if (!/^[1-9]\d*$/.test(uin)) return null;
+  return {
+    uin,
+    uid: String(info?.uid || info?.userUid || info?.accountUid || info?.uidInCore || ""),
+    nick: String(info?.nick || info?.nickName || info?.nickname || ""),
+  };
+}
+
+function activeLoginRecord(response, expectedUin = "") {
+  const data = response?.result && typeof response.result === "object" ? response.result : response;
+  const list = data?.LocalLoginInfoList ?? data?.loginList;
+  if (!Array.isArray(list)) return null;
+  for (const record of list) {
+    const account = attachedAccount(record, true);
+    if (account && (!expectedUin || account.uin === expectedUin)) return account;
+  }
+  return null;
+}
+
 class QQInstance {
   botConfig;
   qqInfo;
@@ -227,13 +295,16 @@ class QQInstance {
   sessionListener = null;
   selfInfo = null;
   msgListener = null;
-  msgListenerRegistered = false;
   buddyListener = null;
-  buddyListenerHandle = null;
   groupListener = null;
-  groupListenerHandle = null;
+  listenerRemovers = new Set();
+  groupListRequests = new Map();
+  groupListTail = Promise.resolve();
   incomingMessageGate = null;
+  messageReports = new MessageDelivery(500);
   incomingMessageTails = /* @__PURE__ */ new Map();
+  pendingMessageWork = 0;
+  nextMessageWarning = 0;
   packetRuntime = null;
   statusCallback = null;
   oneBotEventCallback = null;
@@ -254,8 +325,10 @@ class QQInstance {
   oneBotUinPending = /* @__PURE__ */ new Map();
   oneBotGroupUinPending = /* @__PURE__ */ new Map();
   oneBotHeartbeatTimer = null;
-  msgListenerRetryTimer = null;
-  eventListenerRetryTimer = null;
+  sessionAbort = new AbortController();
+  pollGroups = [];
+  historyPollTimer = null;
+  historyPollingEnabled = false;
   pendingSentMessages = /* @__PURE__ */ new Set();
   pendingNativeEvents = /* @__PURE__ */ new Map();
   forwardSendTail = Promise.resolve();
@@ -264,6 +337,8 @@ class QQInstance {
   oneBotImageRkeyPromise = null;
   oneBotFileStreams = /* @__PURE__ */ new Map();
   oneBotStreamFiles = /* @__PURE__ */ new Set();
+  streamCleanupTimers = new Map();
+  pendingUploadBytes = 0;
   oneBotOnlineClients = [];
   redPackets = /* @__PURE__ */ new Map();
   redPacketCleanupAt = 0;
@@ -288,20 +363,19 @@ class QQInstance {
   setRedPacketCallback(cb) {
     this.redPacketCallback = cb;
   }
-  debugFileLog(line) {
-    try {
-      const file = process.env["ELAINAQQ_DATA_DIR"] + "/attach-debug.log";
-      fs.appendFileSync(file, new Date().toISOString() + " " + line + "\n");
-    } catch {}
-  }
   setStatus(status, extra) {
-      this.runtime = { ...this.runtime, status, ...extra };
+    this.runtime = { ...this.runtime, status, ...extra };
     log(this.botConfig.id, "状态变更:", status);
-      this.statusCallback?.(this.runtime);
+    this.statusCallback?.(this.runtime);
   }
-  async start() {
+  async start(onInitialized) {
     const id = this.botConfig.id;
+    if (!this.sessionAbort.signal.aborted && this.runtime.status !== "offline") return;
+    this.sessionAbort.abort();
+    this.sessionAbort = new AbortController();
+    const { signal } = this.sessionAbort;
     try {
+      this.runtime = { botId: id };
       this.setStatus("logging_in");
       log(id, "=== 开始启动 ElainaQQ ===");
       const [dataPath, dataPathGlobal] = getDataPaths(this.wrapper);
@@ -361,6 +435,9 @@ class QQInstance {
         externalVersion: false
       });
       log(id, "登录服务初始化成功");
+      // 就绪后不再切换运行时，避免重复发起登录。
+      onInitialized?.();
+      onInitialized = undefined;
       const dataTimestamp = Date.now().toString();
       if (this.o3Service) {
         try {
@@ -370,16 +447,18 @@ class QQInstance {
           log(id, "amgom a1 跳过:", e.message);
         }
       }
-            if (String(process.env.ELAINAQQ_ATTACH_MODE || "") === "1") {
+      if (String(process.env.ELAINAQQ_ATTACH_MODE || "") === "1") {
         // Windows Hook 启动模式：QQ UI（app_launcher）已经初始化并登录了共享
         // wrapper session（nt_1）。bridge 不再自己登录/初始化，只等待 UI 侧
         // 完成后挂接监听器，避免二次 init 冲突。
         log(id, "[ATTACH] Hook 模式：等待 QQ UI 完成登录与会话初始化...");
-        await this.attachExistingSession(dataPath);
+        await this.attachExistingSession();
         log(id, "[ATTACH] 挂接完成，跳过独立登录/初始化");
       } else {
-  log(id, "步骤4: 开始登录...");
-        this.selfInfo = await this.doLogin();
+        log(id, "步骤4: 开始登录...");
+        const account = await this.doLogin();
+        signal.throwIfAborted();
+        this.selfInfo = account;
         log(id, "登录完成:", JSON.stringify(this.selfInfo));
         if (this.o3Service) {
           try {
@@ -393,28 +472,43 @@ class QQInstance {
         }
         log(id, "步骤5: 初始化 session...");
         await this.initSession(dataPath);
+        signal.throwIfAborted();
         log(id, "session 初始化完成");
-        this.packetRuntime.initializeAfterSession();
-        log(id, "步骤6: 注册消息监听...");
-        await this.registerMsgListener();
-        this.registerEventListeners();
-        // 群成员快照改为按需加载；启动阶段逐群预热会阻塞 QQNT 的服务线程。
-        this.botConfig.uin = this.selfInfo.uin;
-        this.botConfig.nickname = this.selfInfo.nick || this.selfInfo.uin;
-        botUinMap.set(this.botConfig.id, this.selfInfo.uin);
-        this.setStatus("online", {
-          loginUin: this.selfInfo.uin,
-          nickname: this.botConfig.nickname,
-        });
-        this.oneBotEventCallback?.(createLifecycleEvent(this.getSelfUin()));
-        this.startOneBotHeartbeat();
+        await this.activateSession();
       }
-      log(id, "=== 启动完成, 已上线 ===");
+      if (!signal.aborted) log(id, "=== 启动完成, 已上线 ===");
     } catch (e) {
+      if (signal.aborted) return;
       logErr(id, "=== 启动失败 ===", e.message, e.stack);
-      this.setStatus("error", { error: e.message });
-      logErr(id, "[ATTACH] 启动异常已捕获（不传播，避免拖垮 QQ 进程）");
+      if (onInitialized) throw e;
+      await this.stop(e.message, "error");
+      if (process.env.ELAINAQQ_ATTACH_MODE === "1") {
+        logErr(id, "[ATTACH] 启动异常已捕获（不传播，避免拖垮 QQ 进程）");
+      }
     }
+  }
+  async activateSession() {
+    const { signal } = this.sessionAbort;
+    signal.throwIfAborted();
+    this.packetRuntime.initializeAfterSession();
+    this.incomingMessageGate = new IncomingMessageGate();
+    try {
+      await this.registerEventListeners();
+      signal.throwIfAborted();
+      await this.registerMsgListener();
+      signal.throwIfAborted();
+    } catch (error) {
+      if (!signal.aborted) this.unregisterSessionListeners();
+      throw error;
+    }
+    this.botConfig.uin = this.selfInfo.uin;
+    this.botConfig.nickname = this.selfInfo.nick || this.selfInfo.uin;
+    botUinMap.set(this.botConfig.id, this.selfInfo.uin);
+    this.setStatus("online", { loginUin: this.selfInfo.uin, nickname: this.botConfig.nickname, error: "" });
+    signal.throwIfAborted();
+    this.oneBotEventCallback?.(createLifecycleEvent(this.getSelfUin()));
+    signal.throwIfAborted();
+    this.startOneBotHeartbeat();
   }
   createSession() {
     const id = this.botConfig.id;
@@ -520,20 +614,57 @@ class QQInstance {
     throw new Error(`QQNT 会话接口不兼容: ${JSON.stringify(methods)}${detail}`);
   }
   refreshQrCode() {
+    this.sessionAbort.signal.throwIfAborted();
+    if (this.runtime.status === "online") throw new Error("账号已在线");
     if (!this.loginService) throw new Error("登录服务未初始化");
     this.setStatus("logging_in", { qrcodeUrl: "", qrcodeBase64: "", qrcode: "", error: "" });
     const started = this.loginService.getQRCodePicture();
     if (started === false) throw new Error("QQ 无法生成登录二维码");
     return { started: true };
   }
-  async stop() {
+  async subscribe(service, kind, implementation, signal) {
+    signal.throwIfAborted();
+    const listener = proxied(implementation, (method) =>
+      !signal.aborted && (this.runtime.status === "online" || method === "onKickedOffLine")
+    );
+    const add = `addKernel${kind}Listener`;
+    const remove = `removeKernel${kind}Listener`;
+    const registration = Promise.resolve(service[add](listener));
+    const release = (handle) => {
+      if (handle === false) return;
+      // 消息服务用监听对象退订，群和好友服务也支持数字句柄（包括 0）。
+      const key = kind === "Msg" ? listener : handle ?? listener;
+      releaseListener(() => service[remove]?.(key));
+    };
     try {
+      const handle = await waitForSession(signal, registration, 15000, add);
+      signal.throwIfAborted();
+      if (handle === false) throw new Error(`${add} 注册失败`);
+      this.listenerRemovers.add(() => release(handle));
+      return listener;
+    } catch (error) {
+      registration.then(release, () => {});
+      throw error;
+    }
+  }
+  unregisterSessionListeners() {
+    for (const remove of this.listenerRemovers) remove();
+    this.listenerRemovers.clear();
+    this.buddyListener = null;
+    this.groupListener = null;
+    this.incomingMessageGate = null;
+    this.msgListener = null;
+  }
+  async stop(reason = "", status = "offline") {
+    if (this.sessionAbort.signal.aborted) return;
+    try {
+      this.sessionAbort.abort();
+      this.historyPollingEnabled = false;
+      this.pollGroups = [];
+      if (this.historyPollTimer) clearInterval(this.historyPollTimer);
+      this.historyPollTimer = null;
       if (this.oneBotHeartbeatTimer) clearInterval(this.oneBotHeartbeatTimer);
       this.oneBotHeartbeatTimer = null;
-      if (this.msgListenerRetryTimer) clearTimeout(this.msgListenerRetryTimer);
-      if (this.eventListenerRetryTimer) clearTimeout(this.eventListenerRetryTimer);
-      this.msgListenerRetryTimer = null;
-      this.eventListenerRetryTimer = null;
       for (const pending of Array.from(this.pendingSentMessages)) {
         pending.reject(new OneBotActionError("QQ 会话已停止", 1500, "send_msg"));
       }
@@ -541,59 +672,47 @@ class QQInstance {
         for (const pending of Array.from(waiters)) pending.reject(new OneBotActionError("QQ 会话已停止", 1500));
       }
       this.pendingNativeEvents.clear();
-      if (this.session && this.msgListener) {
-        try {
-          this.getMsgService()?.removeKernelMsgListener?.(this.msgListener);
-        } catch {
-        }
-      }
-      if (this.session && this.buddyListener) {
-        try {
-          this.session.getBuddyService?.().removeKernelBuddyListener?.(this.buddyListenerHandle ?? this.buddyListener);
-        } catch {
-        }
-      }
-      if (this.session && this.groupListener) {
-        try {
-          this.getGroupService()?.removeKernelGroupListener?.(this.groupListenerHandle ?? this.groupListener);
-        } catch {
-        }
-      }
-      this.buddyListener = null;
-      this.buddyListenerHandle = null;
-      this.groupListener = null;
-      this.groupListenerHandle = null;
-      this.msgListenerRegistered = false;
-      this.incomingMessageGate = null;
-      this.incomingMessageTails.clear();
+      this.groupListRequests.clear();
+      this.groupListTail = Promise.resolve();
+      this.unregisterSessionListeners();
+      this.incomingMessageTails = new Map();
+      this.pendingMessageWork = 0;
+      this.oneBotGroupCards.clear();
+      this.oneBotGroupOperators.clear();
+      this.oneBotNoticeKeys.clear();
       this.oneBotGroupIncreaseCandidates.clear();
       this.oneBotGroupInviteArks.clear();
       this.oneBotGroupInviteRequests.clear();
       this.oneBotGroupMemberSnapshots.clear();
-      this.oneBotReplyTargets.clear();
+      this.clearMessageCache();
       this.oneBotUidToUin.clear();
       this.oneBotUinPending.clear();
       this.oneBotGroupUinPending.clear();
       this.packetRuntime?.close();
       this.packetRuntime = null;
-      this.cleanOneBotStreams();
       if (this.startupSession && typeof this.startupSession.stop === "function") {
         try {
           this.startupSession.stop();
         } catch {
         }
       }
-      this.setStatus("offline");
-      log(this.botConfig.id, "已停止");
     } catch (e) {
       logErr(this.botConfig.id, "停止失败:", e.message);
+    } finally {
+      this.session = null;
+      this.startupSession = null;
+      this.loginService = null;
+      this.selfInfo = null;
+      this.oneBotOnlineClients = [];
+      this.setStatus(status, { error: reason, qrcode: "", qrcodeBase64: "", qrcodeUrl: "" });
     }
   }
   startOneBotHeartbeat(interval = 30000) {
+    const { signal } = this.sessionAbort;
     if (this.oneBotHeartbeatTimer) clearInterval(this.oneBotHeartbeatTimer);
-    this.oneBotHeartbeatTimer = setInterval(() => {
-      const online = this.runtime.status === "online";
-      this.oneBotEventCallback?.(createHeartbeatEvent(this.getSelfUin(), interval, online, true));
+    const timer = this.oneBotHeartbeatTimer = setInterval(() => {
+      if (signal.aborted || timer !== this.oneBotHeartbeatTimer || this.runtime.status !== "online") return;
+      this.oneBotEventCallback?.(createHeartbeatEvent(this.getSelfUin(), interval, true, true));
     }, interval);
     this.oneBotHeartbeatTimer.unref?.();
   }
@@ -628,23 +747,16 @@ class QQInstance {
     }
     return null;
   }
-  async waitForGroupService(timeoutMs = 15000) {
-    const deadline = Date.now() + Math.max(0, Number(timeoutMs) || 0);
-    let service = this.getGroupService();
-    while (!service && Date.now() < deadline) {
-      await new Promise((resolve) => setTimeout(resolve, 250));
-      service = this.getGroupService();
+  async waitForService(getService, method, timeoutMs = 15000) {
+    const { signal } = this.sessionAbort;
+    const deadline = Date.now() + timeoutMs;
+    while (true) {
+      signal.throwIfAborted();
+      const service = getService.call(this);
+      if (typeof service?.[method] === "function") return service;
+      if (Date.now() >= deadline) throw new Error(`QQNT 服务尚未就绪: ${method}`);
+      await delay(250, undefined, { signal });
     }
-    return service;
-  }
-  async waitForMsgService(timeoutMs = 15000) {
-    const deadline = Date.now() + Math.max(0, Number(timeoutMs) || 0);
-    let service = this.getMsgService();
-    while (!service && Date.now() < deadline) {
-      await new Promise((resolve) => setTimeout(resolve, 250));
-      service = this.getMsgService();
-    }
-    return service;
   }
   getPacketStatus() {
     return this.packetRuntime?.status() || {
@@ -673,11 +785,11 @@ class QQInstance {
     assertKnownOneBotAction(action);
     switch (action) {
       case "send_msg":
-        return params.message_type === "group" || params.group_id !== void 0 ? this.sendOneBotMessage("group", String(params.group_id), params.message, params.auto_escape) : this.sendOneBotMessage("private", String(params.user_id), params.message, params.auto_escape);
       case "send_group_msg":
-        return this.sendOneBotMessage("group", String(params.group_id), params.message, params.auto_escape);
-      case "send_private_msg":
-        return this.sendOneBotMessage("private", String(params.user_id), params.message, params.auto_escape);
+      case "send_private_msg": {
+        const { type, target } = resolveOneBotSendTarget(action, params);
+        return this.sendOneBotMessage(type, target, params.message, params.auto_escape);
+      }
       case "click_inline_keyboard_button":
         return this.clickInlineKeyboardButton(params);
       case "get_login_info":
@@ -744,16 +856,7 @@ class QQInstance {
       case "get_group_at_all_remain":
         return this.getGroupAtAllRemain(String(params.group_id));
       case "clean_cache":
-        this.oneBotMessages.clear();
-        this.oneBotNativeMessageIds.clear();
-        this.oneBotRawMessages.clear();
-        this.oneBotReplyTargets.clear();
-        this.oneBotForwardMessages.clear();
-        this.oneBotFiles.clear();
-        this.oneBotImageRkeys = null;
-        this.oneBotImageRkeyPromise = null;
-        this.cleanOneBotStreams();
-        this.redPackets.clear();
+        this.clearMessageCache();
         return null;
       case "bot_exit":
         await this.stop();
@@ -1076,14 +1179,16 @@ class QQInstance {
     throw new OneBotActionError(`消息不存在或已过期: ${requestedId}`, 1404, "get_msg");
   }
   async hydrateOneBotMessage(messageId, raw, nativeId = "") {
-    const event = await this.toOneBotEvent(raw, { materializeImages: true });
+    const { signal } = this.sessionAbort;
+    const event = await this.toOneBotEvent(raw, { materializeImages: true, signal });
+    signal.throwIfAborted();
     if (!event) throw new OneBotActionError(`消息为空: ${messageId}`, 1404, "get_msg");
     const canonicalId = String(event.message_id);
     const resolvedNativeId = String(nativeId || nativeMessageKey(raw));
     this.rememberOneBotMessage(event, resolvedNativeId, raw);
     if (canonicalId === String(messageId)) return event;
     const aliasId = Number(messageId) || String(messageId);
-    const aliased = { ...event, message_id: aliasId, message_seq: aliasId, real_id: aliasId };
+    const aliased = { ...event, message_id: aliasId, real_id: aliasId };
     this.rememberOneBotMessage(aliased, resolvedNativeId, raw);
     return aliased;
   }
@@ -1096,15 +1201,24 @@ class QQInstance {
       : event.group_id;
     return this.peerFor(event.message_type, target);
   }
+  resolveActionSequence(params) {
+    const sequence = messageSequence(params);
+    if (sequence || !params.message_id || String(params.message_id) === "0") return sequence;
+    const cached = this.getCachedMessage(params.message_id);
+    const resolved = messageSequence(cached.raw, cached.event);
+    if (!resolved) throw new OneBotActionError("消息缺少协议序号", 1400);
+    return resolved;
+  }
   async getOneBotHistory(type, target, params) {
+    const { signal } = this.sessionAbort;
     if (!target || target === "undefined") throw new OneBotActionError("缺少历史消息目标", 1400);
     const peerUid = type === "private" ? await this.resolveUid(target) : target;
     const peer = this.peerFor(type, peerUid);
     const service = this.getMsgService();
     const count = Math.min(100, Math.max(1, Number(params.count || 20)));
-    const sequence = String(params.message_seq || params.message_id || "0");
+    const sequence = this.resolveActionSequence(params);
     let result;
-    if (sequence !== "0") {
+    if (sequence) {
       const method = requireNativeMethod(service, "getMsgsBySeqAndCount", `get_${type === "group" ? "group" : "friend"}_msg_history`);
       result = await method(peer, sequence, count, true, this.asBoolean(params.reverse_order ?? params.reverseOrder));
     } else {
@@ -1112,38 +1226,27 @@ class QQInstance {
       result = await method(peer, count);
     }
     checkNativeResult(result, "获取消息历史失败");
+    signal.throwIfAborted();
     const messages = [];
     for (const record of Array.from(result?.msgList || [])) {
-      const event = await this.toOneBotEvent(record);
+      const event = await this.toOneBotEvent(record, { signal });
+      signal.throwIfAborted();
       if (!event) continue;
       this.rememberOneBotMessage(event, nativeMessageKey(record), record);
       messages.push(event);
     }
     const oldest = messages.reduce((current, event) => {
-      if (!current) return event;
-      return Number(event.time || 0) < Number(current.time || 0) ? event : current;
+      if (!messageSequence(event)) return current;
+      return !current || compareMessages(event, current) < 0 ? event : current;
     }, null);
     return {
       messages,
-      next_cursor: String(oldest?.real_seq || oldest?.message_seq || ""),
+      next_cursor: messageSequence(oldest),
     };
   }
   /** 群号 → 群 uid（u_xxx）。NTQQ 历史消息接口需要 uid 而不是群号。 */
   async resolveGroupUid(groupId) {
-    const service = this.getGroupService();
-    if (!service?.getGroupList) return "";
-    const waited = await this.waitForNativeEvent(
-      "group_list",
-      () => service.getGroupList(false),
-      (...args) => {
-        const groups = args.find((value) => Array.isArray(value) || value instanceof Map) ?? args[1] ?? args[0];
-        return Array.isArray(groups) || groups instanceof Map || (groups && typeof groups === "object");
-      },
-      (result) => extractNativeGroupList(result) !== undefined,
-    );
-    const rawGroups = waited.direct !== null
-      ? extractNativeGroupList(waited.direct)
-      : (waited.args.find((value) => Array.isArray(value) || value instanceof Map) ?? waited.args[1] ?? waited.args[0]);
+    const rawGroups = await this.requestGroupList(false);
     const wanted = String(groupId);
     for (const group of collectionValues(rawGroups)) {
       if (!group || typeof group !== "object") continue;
@@ -1168,7 +1271,6 @@ class QQInstance {
     }
     // 群号 → uid：历史接口的 chatInfo.peerUid 必须传 uid，传群号返回空列表
     let peerUid = await this.resolveGroupUid(groupId);
-    this.debugFileLog?.(`[RED] scan group=${groupId} uid=${peerUid || "<unresolved>"}`);
     if (!peerUid) {
       // 群列表里没有时退回群号本身（部分版本兼容）
       peerUid = groupId;
@@ -1189,7 +1291,6 @@ class QQInstance {
         pageLimit: count,
       });
     } catch (error) {
-      this.debugFileLog?.(`[RED] scan invoke failed: ${error?.message || error}`);
       throw new OneBotActionError(
         `历史消息接口调用失败: ${error?.message || error}`, 1405, "scan_red_packet_history",
       );
@@ -1208,7 +1309,6 @@ class QQInstance {
         }
       }
     }
-    this.debugFileLog?.(`[RED] scan group=${groupId} msgs=${msgList.length} packets=${found.length}`);
     return { scanned: msgList.length, red_packets: found };
   }
 
@@ -1224,7 +1324,7 @@ class QQInstance {
   async setOneBotEmojiLike(params) {
     const { event, raw } = this.getCachedMessage(params.message_id);
     const peer = this.peerForEvent(event, raw);
-    const sequence = String(raw?.msgSeq || event.real_seq || event.real_id || "");
+    const sequence = messageSequence(raw, event);
     const emojiId = String(params.emoji_id || "");
     if (!sequence || !emojiId) throw new OneBotActionError("消息序号或表情 ID 无效", 1400);
     const method = requireNativeMethod(this.getMsgService(), "setMsgEmojiLikes", "set_msg_emoji_like");
@@ -1237,7 +1337,8 @@ class QQInstance {
   async getOneBotEmojiLikes(params) {
     const { event, raw } = this.getCachedMessage(params.message_id);
     const peer = this.peerForEvent(event, raw);
-    const sequence = String(raw?.msgSeq || event.real_seq || event.real_id || "");
+    const sequence = messageSequence(raw, event);
+    if (!sequence) throw new OneBotActionError("消息缺少协议序号", 1400);
     const emojiId = String(params.emoji_id || "");
     const emojiType = String(params.emoji_type || (emojiId.length > 3 ? "2" : "1"));
     const maximum = Math.max(0, Number(params.count || 0));
@@ -1402,9 +1503,8 @@ class QQInstance {
     return pending.promise;
   }
   async sendOneBotForward(action, params) {
-    const type = action === "send_private_forward_msg" || (!params.group_id && params.user_id) ? "private" : "group";
-    const target = String(type === "group" ? params.group_id : params.user_id);
-    if (!target || target === "undefined") throw new OneBotActionError("合并转发缺少发送目标", 1400, action);
+    const { signal } = this.sessionAbort;
+    const { type, target } = resolveOneBotSendTarget(action, params);
     const nodes = this.normalizeOneBotMessage(params.messages ?? params.message ?? []);
     if (!nodes.length || nodes.some((node) => String(node.type).toLowerCase() !== "node")) {
       throw new OneBotActionError("合并转发只能包含 node 消息段", 1400, action);
@@ -1424,16 +1524,21 @@ class QQInstance {
     const ark = Array.from(raw.elements || []).map((element) => this.forwardArkData(element?.arkElement?.bytesData)).find(Boolean);
     const forwardElement = Array.from(raw.elements || []).find((element) => element?.multiForwardMsgElement)?.multiForwardMsgElement;
     const forwardId = String(ark?.meta?.detail?.resid || forwardElement?.resId || rawId);
-    const event = await this.toOneBotEvent(raw);
+    const receipt = { message_id: messageId, res_id: forwardId, forward_id: forwardId };
+    if (signal.aborted) return receipt;
+    const event = await this.toOneBotEvent(raw).catch((error) => {
+      logErr(this.botConfig.id, "[消息] 转发回显转换失败:", error?.message || error);
+      return null;
+    });
+    if (signal.aborted) return receipt;
     if (event) {
-      const emitted = this.oneBotMessages.has(String(event.message_id));
       this.rememberOneBotMessage(event, rawId, raw);
-      if (!emitted) this.oneBotEventCallback?.(event);
+      void this.reportMessage(event);
     }
     this.rememberForwardReference(raw, [forwardId, messageId]);
     this.rememberOneBotForward(forwardId, nodes);
     this.rememberOneBotForward(messageId, nodes);
-    return { message_id: messageId, res_id: forwardId, forward_id: forwardId };
+    return receipt;
   }
   async forwardOneBotMessage(action, params) {
     const { event, raw, nativeId } = this.getCachedMessage(params.message_id);
@@ -1574,29 +1679,21 @@ class QQInstance {
     }
   }
   async resolveUinUncached(uid) {
-    try {
-      const converted = await this.session?.getUixConvertService?.().getUin([uid]);
-      const uin = converted?.uinInfo?.get?.(uid);
-      if (uin && String(uin) !== "0") return this.rememberUin(uid, uin);
-    } catch {
-    }
-    try {
-      const converted = await this.session?.getProfileService?.().getUinByUid("FriendsServiceImpl", [uid]);
-      const uin = converted?.get?.(uid);
-      if (uin && String(uin) !== "0") return this.rememberUin(uid, uin);
-    } catch {
-    }
-    try {
-      const converted = await this.getGroupService()?.getUinByUids?.([uid]);
-      const uin = converted?.uins?.get?.(uid);
-      if (uin && String(uin) !== "0") return this.rememberUin(uid, uin);
-    } catch {
-    }
-    try {
-      const detail = await this.session?.getProfileService?.().getUserDetailInfo?.(uid);
-      const uin = detail?.uin || detail?.detail?.uin || detail?.data?.uin || detail?.data?.detail?.uin;
-      if (uin && String(uin) !== "0") return this.rememberUin(uid, uin);
-    } catch {
+    const { signal } = this.sessionAbort;
+    // 各版本提供的转换服务不同，停止后不再尝试下一项，也不回填过期结果。
+    const lookups = [
+      async () => (await this.session?.getUixConvertService?.()?.getUin?.([uid]))?.uinInfo?.get?.(uid),
+      async () => (await this.session?.getProfileService?.()?.getUinByUid?.("FriendsServiceImpl", [uid]))?.get?.(uid),
+      async () => (await this.getGroupService()?.getUinByUids?.([uid]))?.uins?.get?.(uid),
+      async () => {
+        const detail = await this.session?.getProfileService?.()?.getUserDetailInfo?.(uid);
+        return detail?.uin || detail?.detail?.uin || detail?.data?.uin || detail?.data?.detail?.uin;
+      },
+    ];
+    for (const lookup of lookups) {
+      if (signal.aborted) break;
+      const uin = await lookup().catch(() => null);
+      if (!signal.aborted && uin && String(uin) !== "0") return this.rememberUin(uid, uin);
     }
     return "0";
   }
@@ -2091,7 +2188,7 @@ class QQInstance {
     const result = await method(Math.min(100, Math.max(1, Number(params.count || 10))));
     checkNativeResult(result, "获取最近会话失败");
     const contacts = Array.from(result?.info?.changedList || result?.changedList || [])
-      .filter((contact) => [1, 2].includes(Number(contact?.chatType)));
+      .filter((contact) => [1, 2, 100].includes(Number(contact?.chatType)));
     return Promise.all(contacts.map(async (contact) => {
       const chatType = Number(contact.chatType || 0);
       const guildId = String(contact.guildId || contact.channelId || "");
@@ -2477,13 +2574,13 @@ class QQInstance {
       this.oneBotStreamFiles.add(filePath);
       forceBase64 = true;
     }
-    const stat = fs.statSync(filePath);
+    const stat = await fs.promises.stat(filePath);
     return {
       file: filePath,
       url: String(outFormat ? filePath : cached?.url || filePath),
       file_size: String(stat.size),
       file_name: String(cached?.name || path.basename(filePath)),
-      base64: forceBase64 || this.asBoolean(params.base64) ? fs.readFileSync(filePath).toString("base64") : undefined,
+      base64: forceBase64 || this.asBoolean(params.base64) ? await fs.promises.readFile(filePath, "base64") : undefined,
     };
   }
   async downloadOneBotFile(params) {
@@ -2501,7 +2598,7 @@ class QQInstance {
     if (materialized.temporary && params.name) {
       const safeName = path.basename(String(params.name)).replace(/[^A-Za-z0-9._-]/g, "_") || "download.bin";
       const renamed = path.join(os.tmpdir(), "elaina_" + process.pid + "_" + Date.now() + "_" + safeName);
-      fs.renameSync(filePath, renamed);
+      await fs.promises.rename(filePath, renamed);
       filePath = renamed;
     }
     if (materialized.temporary) this.oneBotStreamFiles.add(filePath);
@@ -2517,12 +2614,12 @@ class QQInstance {
   }
   async downloadOneBotFileStream(action, params) {
     const filePath = await this.resolveOneBotStreamFile(params, action);
-    const stat = fs.statSync(filePath);
+    const stat = await fs.promises.stat(filePath);
     if (stat.size > 5 * 1024 * 1024) {
       throw new OneBotActionError("内置连接单次文件流最大支持 5 MB", 1400, action);
     }
     const chunkSize = Math.min(1024 * 1024, Math.max(4096, Number(params.chunk_size || 64 * 1024)));
-    const buffer = fs.readFileSync(filePath);
+    const buffer = await fs.promises.readFile(filePath);
     const packets = [{
       type: "stream",
       data_type: "file_info",
@@ -2574,11 +2671,27 @@ class QQInstance {
     const stream = this.oneBotFileStreams.get(streamId);
     if (!stream) return;
     clearTimeout(stream.timeoutId);
+    this.pendingUploadBytes -= stream.bytes;
     stream.chunks.clear();
     this.oneBotFileStreams.delete(streamId);
   }
+  clearMessageCache() {
+    this.messageReports = new MessageDelivery(500);
+    this.oneBotMessages.clear();
+    this.oneBotNativeMessageIds.clear();
+    this.oneBotRawMessages.clear();
+    this.oneBotReplyTargets.clear();
+    this.oneBotForwardMessages.clear();
+    this.oneBotFiles.clear();
+    this.oneBotImageRkeys = null;
+    this.oneBotImageRkeyPromise = null;
+    this.cleanOneBotStreams();
+    this.redPackets.clear();
+  }
   cleanOneBotStreams() {
     for (const streamId of this.oneBotFileStreams.keys()) this.cleanupOneBotStream(streamId);
+    for (const timer of this.streamCleanupTimers.values()) clearTimeout(timer);
+    this.streamCleanupTimers.clear();
     for (const filePath of this.oneBotStreamFiles) this.removeTemporaryFile(filePath);
     this.oneBotStreamFiles.clear();
   }
@@ -2591,6 +2704,9 @@ class QQInstance {
     }
     let stream = this.oneBotFileStreams.get(streamId);
     if (!stream) {
+      if (this.oneBotFileStreams.size >= MAX_UPLOAD_STREAMS || Number(params.file_size) > MAX_UPLOAD_BYTES) {
+        throw new OneBotActionError("同时上传最多 32 个文件，分块缓存总计不超过 64 MiB", 1400, "upload_file_stream");
+      }
       const totalChunks = Number(params.total_chunks || 0);
       if (!Number.isInteger(totalChunks) || totalChunks < 1 || totalChunks > 10000) {
         throw new OneBotActionError("新文件流需要 1 到 10000 的 total_chunks", 1400, "upload_file_stream");
@@ -2603,11 +2719,15 @@ class QQInstance {
         expectedSha256: String(params.expected_sha256 || "").toLowerCase(),
         fileRetention: Math.max(0, Number(params.file_retention ?? 5 * 60 * 1000)),
         chunks: new Map(),
+        bytes: 0,
+        writing: false,
         timeoutId: setTimeout(() => this.cleanupOneBotStream(streamId), 10 * 60 * 1000),
       };
+      stream.timeoutId.unref?.();
       this.oneBotFileStreams.set(streamId, stream);
     }
     if (this.asBoolean(params.verify_only)) return this.oneBotStreamStatus(stream);
+    if (stream.writing) throw new OneBotActionError("文件流正在写入", 1400, "upload_file_stream");
     if (params.chunk_data !== undefined && params.chunk_index !== undefined) {
       const chunkIndex = Number(params.chunk_index);
       if (!Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex >= stream.totalChunks) {
@@ -2617,6 +2737,12 @@ class QQInstance {
       if (chunk.length > 10 * 1024 * 1024) {
         throw new OneBotActionError("单个文件流分块最大支持 10 MB", 1400, "upload_file_stream");
       }
+      const delta = chunk.length - (stream.chunks.get(chunkIndex)?.length || 0);
+      if (this.pendingUploadBytes + delta > MAX_UPLOAD_BYTES) {
+        throw new OneBotActionError("文件流分块缓存总计超过 64 MiB，请完成或重置其他文件流", 1400, "upload_file_stream");
+      }
+      this.pendingUploadBytes += delta;
+      stream.bytes += delta;
       stream.chunks.set(chunkIndex, chunk);
     }
     const shouldComplete = this.asBoolean(params.is_complete) || stream.chunks.size === stream.totalChunks;
@@ -2624,23 +2750,29 @@ class QQInstance {
     if (stream.chunks.size !== stream.totalChunks) {
       throw new OneBotActionError("文件流仍有缺失分块", 1400, "upload_file_stream");
     }
-    const ordered = [];
-    for (let index = 0; index < stream.totalChunks; index += 1) {
-      const chunk = stream.chunks.get(index);
-      if (!chunk) throw new OneBotActionError("文件流缺少第 " + index + " 个分块", 1400, "upload_file_stream");
-      ordered.push(chunk);
-    }
-    const buffer = Buffer.concat(ordered);
-    if (stream.fileSize && buffer.length !== stream.fileSize) {
+    if (stream.fileSize && stream.bytes !== stream.fileSize) {
       throw new OneBotActionError("文件流大小与 file_size 不一致", 1400, "upload_file_stream");
     }
-    const sha256 = createHash("sha256").update(buffer).digest("hex");
-    if (stream.expectedSha256 && sha256 !== stream.expectedSha256) {
-      throw new OneBotActionError("文件流 SHA256 校验失败", 1400, "upload_file_stream");
-    }
     const safeName = stream.filename.replace(/[^A-Za-z0-9._-]/g, "_") || "upload.bin";
-    const filePath = path.join(os.tmpdir(), "elaina_" + process.pid + "_" + Date.now() + "_" + safeName);
-    fs.writeFileSync(filePath, buffer);
+    const filePath = path.join(os.tmpdir(), `elaina_${process.pid}_${randomUUID()}_${safeName}`);
+    const hash = createHash("sha256");
+    let sha256;
+    stream.writing = true;
+    try {
+      await fs.promises.writeFile(filePath, uploadChunks(stream, hash), { flag: "wx", mode: 0o600 });
+      if (this.oneBotFileStreams.get(streamId) !== stream) {
+        throw new OneBotActionError("文件流已重置", 1400, "upload_file_stream");
+      }
+      sha256 = hash.digest("hex");
+      if (stream.expectedSha256 && sha256 !== stream.expectedSha256) {
+        throw new OneBotActionError("文件流 SHA256 校验失败", 1400, "upload_file_stream");
+      }
+    } catch (error) {
+      if (error.code !== "EEXIST") await fs.promises.unlink(filePath).catch(() => {});
+      throw error;
+    } finally {
+      stream.writing = false;
+    }
     const result = {
       type: "response",
       stream_id: streamId,
@@ -2648,17 +2780,20 @@ class QQInstance {
       received_chunks: stream.chunks.size,
       total_chunks: stream.totalChunks,
       file_path: filePath,
-      file_size: buffer.length,
+      file_size: stream.bytes,
       sha256,
     };
     const retention = stream.fileRetention;
     this.cleanupOneBotStream(streamId);
     this.oneBotStreamFiles.add(filePath);
     if (retention > 0) {
-      setTimeout(() => {
+      const timer = setTimeout(() => {
         this.removeTemporaryFile(filePath);
         this.oneBotStreamFiles.delete(filePath);
+        this.streamCleanupTimers.delete(filePath);
       }, retention);
+      timer.unref?.();
+      this.streamCleanupTimers.set(filePath, timer);
     }
     return result;
   }
@@ -2802,7 +2937,7 @@ class QQInstance {
         exttype: "0", refer: "shuoshuo", output_type: "jsonhtml", charset: "utf-8",
         output_charset: "utf-8", upload_hd: "1", hd_width: "2048", hd_height: "10000",
         hd_quality: "96", base64: "1", jsonhtml_callback: "callback",
-        picfile: fs.readFileSync(materialized.path).toString("base64"),
+        picfile: await fs.promises.readFile(materialized.path, "base64"),
         qzreferrer: "https://user.qzone.qq.com/" + auth.uin + "/main",
         backUrls: "http://upbak.photo.qzone.qq.com/cgi-bin/upload/cgi_upload_image,http://119.147.64.75/cgi-bin/upload/cgi_upload_image&url=https://up.qzone.qq.com/cgi-bin/upload/cgi_upload_image?g_tk=" + auth.gtk,
       });
@@ -2886,7 +3021,7 @@ class QQInstance {
     const materialized = await this.materializeFile(String(params.file), ".jpg");
     try {
       const auth = await this.qzoneAuth();
-      const image = fs.readFileSync(materialized.path);
+      const image = await fs.promises.readFile(materialized.path);
       const md5 = createHash("md5").update(image).digest("hex");
       const timestamp = Math.floor(Date.now() / 1000);
       const controlBody = { control_req: [{
@@ -3366,8 +3501,7 @@ class QQInstance {
     if (action === "add_custom_face") {
       const materialized = await this.materializeFile(String(params.file || ""));
       try {
-        const file = fs.readFileSync(materialized.path);
-        const stat = fs.statSync(materialized.path);
+        const stat = await fs.promises.stat(materialized.path);
         const method = requireNativeMethod(service, "addFavEmoji", action);
         const result = await method({
           emojiId: String(params.emoji_id || ""),
@@ -3375,7 +3509,7 @@ class QQInstance {
           emojiPath: materialized.path,
           fileSize: String(params.file_size || stat.size),
           fileName: String(params.file_name || path.basename(materialized.path)),
-          md5: String(params.md5 || createHash("md5").update(file).digest("hex")),
+          md5: String(params.md5 || await this.hashFile(materialized.path)),
           isMarkFace: this.asBoolean(params.is_mark_face),
           isOrigin: this.asBoolean(params.is_origin, true),
         });
@@ -3536,7 +3670,6 @@ class QQInstance {
   emitRedPackets(msg, elements) {
     for (const element of elements) {
       if (!element?.walletElement) continue;
-      this.debugFileLog?.("[RED] walletElement detected billNo=" + (this.redPacketBillNo(element.walletElement) || "?"));
       const packet = this.rememberRedPacket(msg, element.walletElement);
       if (!packet) continue;
       this.redPacketCallback?.(this.redPacketPayload(packet));
@@ -3686,13 +3819,12 @@ class QQInstance {
     if (!service || typeof service.clickInlineKeyboardButton !== "function") {
       throw new Error("当前 QQ 协议不支持 clickInlineKeyboardButton");
     }
-    // 参数与 NapCat ClickInlineKeyboardButton 一致:
-    // msg_seq 缺省为 "10086", button_id 缺省为 "1", chatType=2 (群聊)。
+    // 仅在未引用具体消息时沿用旧版 NapCat 的默认按钮参数。
     const result = await service.clickInlineKeyboardButton({
       buttonId: String(params.button_id || "1"),
       peerId: String(params.group_id || ""),
       botAppid: String(params.bot_appid || ""),
-      msgSeq: String(params.msg_seq ?? params.message_seq ?? params.real_seq ?? "10086"),
+      msgSeq: this.resolveActionSequence(params) || "10086",
       callback_data: String(params.callback_data || ""),
       dmFlag: 0,
       chatType: 2
@@ -3706,6 +3838,7 @@ class QQInstance {
     };
   }
   async sendOneBotMessage(type, target, message, autoEscape = false, elementContext = null) {
+    const { signal } = this.sessionAbort;
     if (!target || target === "undefined") throw new OneBotActionError("缺少消息目标", 1400);
     const segments = this.normalizeOneBotMessage(message, autoEscape);
     const nodeCount = segments.filter((segment) => String(segment?.type || "").toLowerCase() === "node").length;
@@ -3857,15 +3990,12 @@ class QQInstance {
       const rawId = String(result?.msgId || result?.messageId || result?.msg_id || Date.now());
       const fallbackPeerUid = type === "private" ? await this.resolveUid(target) : target;
       const messageId = toOneBotMessageId(rawId, result, type === "group" ? 2 : 1, fallbackPeerUid);
-      this.oneBotNativeMessageIds.set(String(messageId), rawId);
+      if (signal.aborted) return { message_id: messageId };
       const event = createOneBotEvent(this.getSelfUin(), "message_sent", {
         time: Date.now(),
         message_type: type,
         sub_type: type === "group" ? "normal" : "friend",
-        message_id: messageId,
-        message_seq: messageId,
-        real_id: messageId,
-        real_seq: String(result?.msgSeq || ""),
+        ...messageIdentity(messageId, result, result?.msg, result?.message),
         user_id: Number(this.getSelfUin()) || this.getSelfUin(),
         message: segments,
         raw_message: this.toOneBotRawMessage(segments).trim(),
@@ -3881,9 +4011,8 @@ class QQInstance {
       if (type === "group") event.group_id = Number(target) || target;
       else event.target_id = Number(target) || target;
       if (type === "group") event.target_id = Number(target) || target;
-      const emitted = this.oneBotMessages.has(String(messageId));
       this.rememberOneBotMessage(event, rawId, result?.msgId ? result : result?.msg || result?.message || null);
-      if (!emitted) this.oneBotEventCallback?.(event);
+      void this.reportMessage(event);
       return { message_id: messageId };
     } finally {
       if (sendCompleted) this.scheduleTemporaryFileCleanup(temporaryFiles);
@@ -4024,19 +4153,22 @@ class QQInstance {
     let cached;
     if (data.id !== undefined && data.id !== null && data.id !== "") {
       cached = this.getCachedMessage(String(data.id));
-    } else if (data.seq !== undefined && data.seq !== null) {
-      const sequence = String(data.seq);
+    } else {
+      const sequence = messageSequence(data);
       for (const [key, event] of this.oneBotMessages) {
-        if (String(event.real_seq || event.real_id || "") === sequence) {
-          cached = this.getCachedMessage(key);
-          break;
+        if (sequence && messageSequence(event) === sequence) {
+          const match = this.getCachedMessage(key);
+          if (cached && cached.nativeId !== match.nativeId) {
+            throw new OneBotActionError("消息序号不唯一，请使用消息 ID", 1400, "send_msg");
+          }
+          cached = match;
         }
       }
     }
     if (!cached) throw new OneBotActionError("回复消息不存在或已过期", 1404, "send_msg");
     const event = cached.event || {};
     const raw = cached.raw || {};
-    const sequence = String(raw.msgSeq || event.real_seq || event.real_id || data.seq || "");
+    const sequence = messageSequence(raw, event, data);
     const senderUin = String(raw.senderUin || event.user_id || "");
     return {
       elementType: 7,
@@ -4156,18 +4288,38 @@ class QQInstance {
     const peer = String(msg?.peerUid || msg?.peerUin || msg?.senderUid || msg?.senderUin || nativeMessageKey(msg));
     return `${chatType}:${peer}`;
   }
+  messageQueueFull() {
+    if (this.pendingMessageWork < MAX_MESSAGE_WORK) return false;
+    const now = Date.now();
+    if (now >= this.nextMessageWarning) {
+      this.nextMessageWarning = now + 30_000;
+      logErr(this.botConfig.id, "[消息] 转换队列已满，跳过新消息");
+    }
+    return true;
+  }
   enqueueMessageWork(msg, work, label = "[消息] 消息处理失败:") {
+    const { signal } = this.sessionAbort;
+    if (signal.aborted || this.messageQueueFull()) return Promise.resolve(false);
     const key = this.messageWorkKey(msg);
-    const previous = this.incomingMessageTails.get(key) || Promise.resolve();
+    this.pendingMessageWork++;
+    const tails = this.incomingMessageTails;
+    const previous = tails.get(key) || Promise.resolve();
     const current = previous
       .catch(() => {})
-      .then(work)
+      .then(() => {
+        // 停机清空队列后，尚未开始的任务不再访问已关闭的会话。
+        if (signal.aborted || this.incomingMessageTails !== tails) return false;
+        return work(signal);
+      })
       .catch((error) => {
-        logErr(this.botConfig.id, label, error?.message || error);
+        if (!signal.aborted) logErr(this.botConfig.id, label, error?.message || error);
+        return false;
       });
-    this.incomingMessageTails.set(key, current);
+    tails.set(key, current);
     const cleanup = () => {
-      if (this.incomingMessageTails.get(key) === current) this.incomingMessageTails.delete(key);
+      if (this.incomingMessageTails !== tails) return;
+      this.pendingMessageWork--;
+      if (tails.get(key) === current) tails.delete(key);
     };
     current.then(cleanup, cleanup);
     return current;
@@ -4232,7 +4384,7 @@ class QQInstance {
     const resolvedInput = await this.resolveOneBotMediaInput(input, "send_msg");
     const materialized = await this.materializeFile(resolvedInput, ".png");
     try {
-      const image = this.inspectImageFile(materialized.path);
+      const image = await this.inspectImageFile(materialized.path);
       const originalName = path.basename(materialized.path, path.extname(materialized.path));
       const fileName = originalName + image.extension;
       const prepared = await this.prepareRichMediaFile(materialized.path, fileName, 2, subType);
@@ -4266,7 +4418,7 @@ class QQInstance {
     }
   }
   async prepareRichMediaFile(filePath, fileName, elementType, elementSubType = 0) {
-    const stat = fs.statSync(filePath);
+    const stat = await fs.promises.stat(filePath);
     if (!stat.size) throw new Error("媒体文件大小为 0");
     const md5 = await this.hashFile(filePath, "md5");
     const msgService = this.getMsgService();
@@ -4282,9 +4434,9 @@ class QQInstance {
       file_uuid: "",
     }) || "");
     if (!mediaPath) throw new Error("QQ 未返回图片富媒体缓存路径");
-    fs.mkdirSync(path.dirname(mediaPath), { recursive: true });
+    await fs.promises.mkdir(path.dirname(mediaPath), { recursive: true });
     const copiedToMediaCache = path.resolve(filePath).toLowerCase() !== path.resolve(mediaPath).toLowerCase();
-    if (copiedToMediaCache) fs.copyFileSync(filePath, mediaPath);
+    if (copiedToMediaCache) await fs.promises.copyFile(filePath, mediaPath);
     return {
       path: mediaPath,
       fileName,
@@ -4302,8 +4454,17 @@ class QQInstance {
       input.on("error", reject);
     });
   }
-  inspectImageFile(filePath) {
-    const buffer = fs.readFileSync(filePath);
+  async inspectImageFile(filePath) {
+    const file = await fs.promises.open(filePath, "r");
+    try {
+      const header = Buffer.allocUnsafe(64 * 1024);
+      const { bytesRead } = await file.read(header, 0, header.length, 0);
+      return await this.inspectImageHeader(header.subarray(0, bytesRead), file);
+    } finally {
+      await file.close();
+    }
+  }
+  async inspectImageHeader(buffer, file) {
     const fallback = { width: 1024, height: 1024, extension: ".jpg", picType: 1000 };
     if (buffer.length >= 24 && buffer.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) {
       return { width: buffer.readUInt32BE(16), height: buffer.readUInt32BE(20), extension: ".png", picType: 1000 };
@@ -4339,18 +4500,28 @@ class QQInstance {
     }
     if (buffer.length >= 4 && buffer[0] === 0xff && buffer[1] === 0xd8) {
       let offset = 2;
-      while (offset + 9 < buffer.length) {
+      let position = 0;
+      // JPEG 可能有多个大段 EXIF/ICC 数据。按标记跳过，复用同一小块内存。
+      while (true) {
+        if (offset + 9 > buffer.length) {
+          position += offset;
+          const { bytesRead } = await file.read(buffer, 0, buffer.length, position);
+          if (bytesRead < 9) break;
+          buffer = buffer.subarray(0, bytesRead);
+          offset = 0;
+        }
         if (buffer[offset] !== 0xff) {
           offset += 1;
           continue;
         }
         const marker = buffer[offset + 1];
-        if (marker === 0xd8 || marker === 0xd9 || (marker >= 0xd0 && marker <= 0xd7)) {
+        if (marker === 0xd9 || marker === 0xda) break;
+        if (marker === 0xd8 || (marker >= 0xd0 && marker <= 0xd7)) {
           offset += 2;
           continue;
         }
         const length = buffer.readUInt16BE(offset + 2);
-        if (length < 2 || offset + length + 2 > buffer.length) break;
+        if (length < 2) break;
         if ([0xc0, 0xc1, 0xc2, 0xc3, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf].includes(marker)) {
           return { width: buffer.readUInt16BE(offset + 7), height: buffer.readUInt16BE(offset + 5), extension: ".jpg", picType: 1000 };
         }
@@ -4413,16 +4584,16 @@ class QQInstance {
         if (data.thumb) {
           const thumbInput = await this.resolveOneBotMediaInput(String(data.thumb), "send_msg");
           const thumbMaterialized = await this.materializeFile(thumbInput, ".jpg");
-          thumbnail = fs.readFileSync(thumbMaterialized.path);
           if (thumbMaterialized.temporary) cleanupPaths.push(thumbMaterialized.path);
+          thumbnail = await fs.promises.readFile(thumbMaterialized.path);
         }
         const thumbRoot = prepared.path.includes(`${path.sep}Ori${path.sep}`)
           ? prepared.path.replace(`${path.sep}Ori${path.sep}`, `${path.sep}Thumb${path.sep}`)
           : prepared.path;
         const thumbExtension = thumbnail.length >= 2 && thumbnail[0] === 0xff && thumbnail[1] === 0xd8 ? ".jpg" : ".png";
         const thumbPath = path.join(path.dirname(thumbRoot), `${prepared.md5}_0${thumbExtension}`);
-        fs.mkdirSync(path.dirname(thumbPath), { recursive: true });
-        fs.writeFileSync(thumbPath, thumbnail);
+        await fs.promises.mkdir(path.dirname(thumbPath), { recursive: true });
+        await fs.promises.writeFile(thumbPath, thumbnail);
         cleanupPaths.push(thumbPath);
         const thumbMd5 = createHash("md5").update(thumbnail).digest("hex");
         element = {
@@ -4445,7 +4616,7 @@ class QQInstance {
           },
         };
       } else {
-        const stat = fs.statSync(materialized.path);
+        const stat = await fs.promises.stat(materialized.path);
         const online = segmentType === "onlinefile";
         element = {
           elementType: online ? (this.asBoolean(data.is_dir ?? data.isDir) ? 30 : 23) : 3,
@@ -4503,13 +4674,18 @@ class QQInstance {
     const value = input.trim();
     if (!value) throw new Error("文件地址为空");
     const extension = this.inferFileExtension(value, preferredExtension);
-    const tempPath = path.join(os.tmpdir(), `elaina_${process.pid}_${Date.now()}_${Math.random().toString(16).slice(2)}${extension}`);
+    const tempPath = path.join(os.tmpdir(), `elaina_${process.pid}_${randomUUID()}${extension}`);
     if (value.startsWith("base64://") || value.startsWith("data:")) {
       const encoded = value.startsWith("base64://") ? value.slice(9) : value.slice(value.indexOf(",") + 1);
       const data = Buffer.from(encoded, "base64");
       if (!data.length) throw new Error("base64 文件内容为空");
       if (data.length > 16 * 1024 * 1024) throw new Error("base64 文件超过 16 MB 限制");
-      fs.writeFileSync(tempPath, data);
+      try {
+        await fs.promises.writeFile(tempPath, data, { flag: "wx", mode: 0o600 });
+      } catch (error) {
+        if (error.code !== "EEXIST") await fs.promises.unlink(tempPath).catch(() => {});
+        throw error;
+      }
       return { path: tempPath, temporary: true };
     }
     if (/^https?:\/\//i.test(value)) {
@@ -4522,8 +4698,9 @@ class QQInstance {
       if (os.platform() === "win32" && /^\/[A-Za-z]:/.test(localPath)) localPath = localPath.slice(1);
     }
     localPath = path.resolve(localPath);
-    if (!fs.existsSync(localPath) || !fs.statSync(localPath).isFile()) throw new Error("文件不存在");
-    const realPath = fs.realpathSync(localPath);
+    const stat = await fs.promises.stat(localPath).catch(() => null);
+    if (!stat?.isFile()) throw new Error("文件不存在");
+    const realPath = await fs.promises.realpath(localPath);
     const roots = [process.env["ELAINAQQ_DATA_DIR"], os.tmpdir()]
       .filter(Boolean).map((item) => path.resolve(String(item)));
     const allowed = roots.some((root) => realPath === root || realPath.startsWith(root + path.sep));
@@ -4533,45 +4710,38 @@ class QQInstance {
   async downloadFile(url, destination, redirects = 0, headers = {}) {
     if (redirects > 5) throw new Error("下载图片重定向次数过多");
     url = (await this.assertSafeRemoteUrl(url)).toString();
-    const client = url.startsWith("https:") ? (await import('https')).default : (await import('http')).default;
-    await new Promise((resolve, reject) => {
-      const request = client.get(url, { headers }, (response) => {
-        const status = Number(response.statusCode || 0);
-        if (status >= 300 && status < 400 && response.headers.location) {
-          response.resume();
-          const next = new URL(response.headers.location, url).toString();
-          this.downloadFile(next, destination, redirects + 1, headers).then(resolve, reject);
-          return;
-        }
-        if (status < 200 || status >= 300) {
-          response.resume();
-          reject(new Error(`下载图片失败: HTTP ${status}`));
-          return;
-        }
-        const maxSize = 16 * 1024 * 1024;
-        const declared = Number(response.headers["content-length"] || 0);
-        if (declared > maxSize) {
-          response.resume();
-          reject(new Error("下载图片超过 16 MB 限制"));
-          return;
-        }
-        const output = fs.createWriteStream(destination);
-        let received = 0;
-        response.on("data", (chunk) => {
-          received += chunk.length;
-          if (received > maxSize) {
-            const error = new Error("下载图片超过 16 MB 限制");
-            request.destroy(error);
-            output.destroy(error);
-          }
-        });
-        response.pipe(output);
-        output.on("finish", () => output.close(() => resolve()));
-        output.on("error", reject);
-      });
-      request.setTimeout(3e4, () => request.destroy(new Error("下载图片超时")));
-      request.on("error", reject);
+    const client = url.startsWith("https:") ? https : http;
+    const response = await new Promise((resolve, reject) => {
+      client.get(url, { headers, signal: AbortSignal.timeout(30_000) }, resolve).once("error", reject);
     });
+    const status = Number(response.statusCode || 0);
+    if (status >= 300 && status < 400 && response.headers.location) {
+      response.destroy();
+      const next = new URL(response.headers.location, url).toString();
+      return this.downloadFile(next, destination, redirects + 1, headers);
+    }
+    if (status < 200 || status >= 300) {
+      response.destroy();
+      throw new Error(`下载图片失败: HTTP ${status}`);
+    }
+    const maxSize = 16 * 1024 * 1024;
+    if (Number(response.headers["content-length"]) > maxSize) {
+      response.destroy();
+      throw new Error("下载图片超过 16 MB 限制");
+    }
+    try {
+      await pipeline(response, async function* (source) {
+        let received = 0;
+        for await (const chunk of source) {
+          received += chunk.length;
+          if (received > maxSize) throw new Error("下载图片超过 16 MB 限制");
+          yield chunk;
+        }
+      }, fs.createWriteStream(destination, { flags: "wx", mode: 0o600 }));
+    } catch (error) {
+      if (error.code !== "EEXIST") await fs.promises.unlink(destination).catch(() => {});
+      throw error;
+    }
   }
   async assertSafeRemoteUrl(rawUrl) {
     const parsed = new URL(String(rawUrl));
@@ -4593,43 +4763,45 @@ class QQInstance {
     }
     return parsed;
   }
+  // QQNT 的群列表回调没有请求 ID。相同参数合并请求，刷新与普通查询串行。
+  requestGroupList(forced) {
+    const { signal } = this.sessionAbort;
+    if (this.groupListRequests.has(forced)) return this.groupListRequests.get(forced);
+    const request = this.groupListTail.then(async () => {
+      signal.throwIfAborted();
+      const service = await this.waitForService(this.getGroupService, "getGroupList");
+      signal.throwIfAborted();
+      const waited = await this.waitForNativeEvent(
+        "group_list",
+        async () => {
+          signal.throwIfAborted();
+          const result = await service.getGroupList(forced);
+          return checkNativeResult(result, "获取群列表失败");
+        },
+        (...args) => args.some((value) => value !== null && typeof value === "object"),
+        (result) => extractNativeGroupList(result) !== undefined,
+      );
+      signal.throwIfAborted();
+      const result = waited.direct ?? waited.args.find((value) => extractNativeGroupList(value) !== undefined)
+        ?? waited.args[1] ?? waited.args[0];
+      checkNativeResult(result, "获取群列表失败");
+      const groups = extractNativeGroupList(result);
+      if (groups !== undefined) return groups;
+      // 兼容旧回调直接返回以群号为键的对象。
+      if (result && typeof result === "object" && Object.values(result).every(
+        (group) => group && typeof group === "object" && (group.groupCode ?? group.groupId ?? group.group_id) != null
+      )) return result;
+      throw new OneBotActionError("QQ 返回的群列表格式无效", 1500, "get_group_list");
+    });
+    this.groupListRequests.set(forced, request);
+    const cleanup = () => {
+      if (this.groupListRequests.get(forced) === request) this.groupListRequests.delete(forced);
+    };
+    this.groupListTail = request.then(cleanup, cleanup);
+    return request;
+  }
   async queryGroupList(params = {}) {
-    // QQNT 某些版本在 session.init 返回后才异步挂载 GroupService；
-    // 不能把这个短暂窗口误报成“没有群”。
-    const service = await this.waitForGroupService();
-    try {
-      const sessionMethods = Object.getOwnPropertyNames(Object.getPrototypeOf(this.session) || {})
-        .filter((n) => /service/i.test(n)).join(",");
-      this.debugFileLog?.("[GLIST] session=" + (this.session ? "ok" : "null") + " serviceMethods=[" + sessionMethods + "]");
-    } catch {}
-    let svcErr = "";
-    let svc2 = null;
-    try {
-      svc2 = this.getGroupService();
-    } catch (error) {
-      svcErr = String(error?.message || error);
-    }
-    this.debugFileLog?.("[GLIST] direct call service=" + (svc2 ? "ok" : "null") + " err=" + (svcErr || "none"));
-    this.debugFileLog?.("[GLIST] service=" + (service ? "ok" : "null") + " hasGetGroupList=" + (service?.getGroupList ? "yes" : "no"));
-    if (!service?.getGroupList) return [];
-    const forced = this.asBoolean(params.no_cache, false);
-    const waited = await this.waitForNativeEvent(
-      "group_list",
-      () => service.getGroupList(forced),
-      (...args) => {
-        const groups = args.find((value) => Array.isArray(value) || value instanceof Map) ?? args[1] ?? args[0];
-        return Array.isArray(groups) || groups instanceof Map || (groups && typeof groups === "object");
-      },
-      (result) => extractNativeGroupList(result) !== undefined,
-    );
-    if (waited.direct !== null) {
-      checkNativeResult(waited.direct, "获取群列表失败");
-    }
-    this.debugFileLog?.("[GLIST] direct=" + (waited.direct !== null ? "yes" : "no") + " args=" + JSON.stringify(waited.args).slice(0, 200));
-    const rawGroups = waited.direct !== null
-      ? extractNativeGroupList(waited.direct)
-      : (waited.args.find((value) => Array.isArray(value) || value instanceof Map) ?? waited.args[1] ?? waited.args[0]);
-    this.debugFileLog?.("[GLIST] rawGroups=" + JSON.stringify(rawGroups).slice(0, 300));
+    const rawGroups = await this.requestGroupList(this.asBoolean(params.no_cache, false));
     return collectionValues(rawGroups)
       .filter((group) => group && typeof group === "object")
       .map((group) => oneBotGroup(group))
@@ -4640,6 +4812,7 @@ class QQInstance {
     return oneBotGroup({ ...data, groupCode: data.groupCode || groupId }, groupId);
   }
   async queryGroupMemberList(groupId, params = {}) {
+    const { signal } = this.sessionAbort;
     const service = this.getGroupService();
     if (!service?.getAllMemberList) return [];
     const forced = this.asBoolean(params.no_cache, false);
@@ -4652,6 +4825,7 @@ class QQInstance {
       },
       (result) => extractNativeMemberMap(result) !== undefined,
     );
+    signal.throwIfAborted();
     if (waited.direct !== null) checkNativeResult(waited.direct, "获取群成员列表失败");
     const infos = waited.direct !== null
       ? extractNativeMemberMap(waited.direct)
@@ -4993,19 +5167,18 @@ class QQInstance {
   /** QQNT 登录流程 */
   doLogin() {
     const id = this.botConfig.id;
+    const { signal } = this.sessionAbort;
+    signal.throwIfAborted();
+    const service = this.loginService;
     return new Promise((resolve, reject) => {
-      let isLogined = false;
+      let settled = false;
       let quickLoginInProgress = false;
       let pendingLogin = null;
-      let quickFallbackTimer = null;
+      let registered = false;
       let qrScanFallbackTimer = null;
       let qrRequestTimer = null;
       let qrRequestAttempts = 0;
       let qrAvailable = false;
-      const clearQuickFallback = () => {
-        if (quickFallbackTimer) clearTimeout(quickFallbackTimer);
-        quickFallbackTimer = null;
-      };
       const clearQrScanFallback = () => {
         if (qrScanFallbackTimer) clearTimeout(qrScanFallbackTimer);
         qrScanFallbackTimer = null;
@@ -5014,10 +5187,22 @@ class QQInstance {
         if (qrRequestTimer) clearTimeout(qrRequestTimer);
         qrRequestTimer = null;
       };
+      const finish = (error, account) => {
+        if (settled) return;
+        settled = true;
+        clearQrScanFallback();
+        clearQrRequest();
+        signal.removeEventListener("abort", abort);
+        if (this.loginListener === listener) this.loginListener = null;
+        if (registered) releaseListener(remove);
+        if (error) reject(error);
+        else resolve(account);
+      };
+      const abort = () => finish(signal.reason);
       const requestQrCode = (reason, attempt = 0) => {
-        if (isLogined) return;
-        clearQuickFallback();
+        if (settled) return;
         quickLoginInProgress = false;
+        pendingLogin = null;
         if (attempt === 0) {
           clearQrScanFallback();
           qrRequestAttempts = 0;
@@ -5028,11 +5213,11 @@ class QQInstance {
         }
         const delay = attempt === 0 ? 300 : 1200;
         qrRequestTimer = setTimeout(() => {
-          if (isLogined) return;
+          if (settled) return;
           qrRequestAttempts = attempt + 1;
           let started = false;
           try {
-            started = this.loginService.getQRCodePicture();
+            started = service.getQRCodePicture();
             log(id, `[LOGIN] 请求二维码 (${qrRequestAttempts}/4), native返回:`, String(started));
           } catch (error) {
             logErr(id, "[LOGIN] 请求二维码异常:", error.message);
@@ -5049,7 +5234,7 @@ class QQInstance {
         }, delay);
       };
       const completeLogin = (loginResult) => {
-        if (isLogined) return;
+        if (settled) return;
         const result = loginResult && typeof loginResult === "object"
           ? (loginResult.data && typeof loginResult.data === "object"
             ? loginResult.data
@@ -5059,27 +5244,24 @@ class QQInstance {
           : {};
         const uid = String(result.uid || result.userUid || result.accountUid || pendingLogin?.uid || "");
         const uin = String(result.uin || result.account || result.mainAccount || result.accountUin || pendingLogin?.uin || this.botConfig.uin || "");
-        if (!uid || !uin) {
+        if (!uid || !/^[1-9]\d*$/.test(uin)) {
           logErr(id, "[LOGIN] 登录回调缺少 uid/uin");
           requestQrCode("登录信息不完整");
           return;
         }
-        isLogined = true;
-        clearQuickFallback();
-        clearQrScanFallback();
-        clearQrRequest();
         const nick = String(result.nickName || result.nickname || result.nick || pendingLogin?.nickName || "");
         log(id, "[LOGIN] 登录成功");
         // 将本次成功登录标记为可自动恢复。部分 QQNT 版本不会在扫码
         // 成功后自动更新该标记，导致下一次启动又回到二维码流程。
         try {
-          const autoLoginResult = this.loginService?.setAutoLogin?.(uin, true);
+          const autoLoginResult = service?.setAutoLogin?.(uin, true);
           if (autoLoginResult && typeof autoLoginResult.then === "function") {
             autoLoginResult.catch((error) => logErr(id, "[LOGIN] 保存自动登录状态失败:", error?.message || error));
           }
         } catch (error) {
           logErr(id, "[LOGIN] 保存自动登录状态失败:", error?.message || error);
         }
+        finish(null, { uid, uin, nick, online: true });
         this.setStatus("authorizing", {
           loginUin: uin,
           qrcodeUrl: "",
@@ -5087,7 +5269,6 @@ class QQInstance {
           qrcode: "",
           error: ""
         });
-        resolve({ uid, uin, nick, online: true });
       };
       const loginListener = new LoginListener();
       loginListener.onUserLoggedIn = () => {
@@ -5104,17 +5285,19 @@ class QQInstance {
         const waitAndLogin = async () => {
           let tryCount = 0;
           while (tryCount < 60) {
-            const status = this.loginService.getMsfStatus();
+            const status = service.getMsfStatus();
             log(id, "[LOGIN] 等待网络连接... getMsfStatus:", status);
             if (status !== 3) break;
-            await new Promise((r) => setTimeout(r, 500));
+            await delay(500, undefined, { signal });
+            if (settled) return;
             tryCount++;
           }
-          if (this.loginService.getMsfStatus() === 3) throw new Error("QQ 登录网络连接超时");
+          if (service.getMsfStatus() === 3) throw new Error("QQ 登录网络连接超时");
           log(id, "[LOGIN] 网络已连接");
           const uin = this.botConfig.uin;
           if (uin) {
-            const historyList = await this.loginService.getLoginList();
+            const historyList = await service.getLoginList();
+            if (settled) return;
             const list = Array.isArray(historyList?.LocalLoginInfoList)
               ? historyList.LocalLoginInfoList
               : [];
@@ -5128,15 +5311,15 @@ class QQInstance {
               pendingLogin = loginInfo;
               quickLoginInProgress = true;
               try {
-                const res = await this.loginService.quickLoginWithUin(uin);
+                const res = await service.quickLoginWithUin(uin);
+                if (settled || !quickLoginInProgress) return;
                 const quickLoginSuccess = String(res?.result ?? "") === "0" && !res?.loginErrorInfo?.errMsg;
                 if (!quickLoginSuccess) {
                   const message = res?.loginErrorInfo?.errMsg || "快速登录失败，错误码: " + String(res?.result ?? "unknown");
                   log(id, "[LOGIN] 快速登录失败:", message);
                   requestQrCode("快速登录失败");
-                } else if (!isLogined) {
+                } else {
                   completeLogin({ ...loginInfo, ...res, uin: res?.uin || uin });
-                  if (!isLogined) quickFallbackTimer = setTimeout(() => requestQrCode("快速登录等待超时"), 15e3);
                 }
               } catch (e) {
                 logErr(id, "[LOGIN] 快速登录异常:", e.message);
@@ -5150,14 +5333,15 @@ class QQInstance {
           }
         };
         waitAndLogin().catch((error) => {
+          if (settled) return;
           logErr(id, "[LOGIN] 登录初始化异常:", error.message);
-          if (!isLogined) reject(error);
+          finish(error);
         });
         loginListener.onLoginConnected = () => {
         };
       };
       loginListener.onQRCodeGetPicture = (data) => {
-        if (isLogined) return;
+        if (settled) return;
         const { qrcodeUrl, qrcodeBase64 } = normalizeQrData(data);
         qrAvailable = Boolean(qrcodeUrl || qrcodeBase64);
         clearQrRequest();
@@ -5172,7 +5356,7 @@ class QQInstance {
       };
       loginListener.onQRCodeSessionFailed = (errType, errCode) => {
         log(id, "[LOGIN] onQRCodeSessionFailed:", errType, errCode);
-        if (!isLogined) {
+        if (!settled) {
           if (errType === 1 && errCode === 3) {
             log(id, "[LOGIN] 二维码过期，刷新");
           }
@@ -5186,7 +5370,7 @@ class QQInstance {
       loginListener.onLoginFailed = () => {
         logErr(id, "[LOGIN] 登录失败");
         if (quickLoginInProgress) requestQrCode("快速登录回调失败");
-        else if (!isLogined) this.setStatus("logging_in", { error: "登录失败，请在手机 QQ 中检查登录状态" });
+        else if (!settled) this.setStatus("logging_in", { error: "登录失败，请在手机 QQ 中检查登录状态" });
       };
       loginListener.onQRCodeSessionQuickLoginFailed = () => {
         logErr(id, "[LOGIN] 快速登录会话失效");
@@ -5202,76 +5386,78 @@ class QQInstance {
         log(id, "[LOGIN] 登录状态更新");
       };
       loginListener.onQRCodeSessionUserScaned = () => {
-        if (isLogined) return;
+        if (settled) return;
         log(id, "[LOGIN] 用户已扫码");
         this.setStatus("logging_in", { qrcodeUrl: "", qrcodeBase64: "", qrcode: "", error: "" });
         clearQrScanFallback();
-        qrScanFallbackTimer = setTimeout(async () => {
-          if (isLogined) return;
+        const timer = qrScanFallbackTimer = setTimeout(async () => {
+          if (settled) return;
           try {
-            const history = await this.loginService.getLoginList();
-            const list = Array.isArray(history?.LocalLoginInfoList) ? history.LocalLoginInfoList : [];
+            const history = await service.getLoginList();
+            if (settled || qrScanFallbackTimer !== timer) return;
             const expectedUin = String(this.botConfig.uin || pendingLogin?.uin || "");
-            const candidate = expectedUin
-              ? list.find((item) => String(item?.uin || "") === expectedUin)
-              : list.find((item) => item?.uin && item?.uid);
-            if (candidate?.uin && candidate?.uid && this.loginService.getMsfStatus() !== 3) {
-              log(id, "[LOGIN] 未收到标准成功回调，使用扫码后的登录记录完成登录");
+            const candidate = activeLoginRecord(history, expectedUin);
+            if (candidate?.uid && service.getMsfStatus() !== 3) {
+              log(id, "[LOGIN] 已确认当前扫码账号在线");
               completeLogin(candidate);
             }
           } catch (error) {
             logErr(id, "[LOGIN] 扫码登录兜底检查失败:", error.message);
           }
-        // 等待真实的扫码登录回调后再初始化会话。部分旧版 QQ 回调较慢，
-        // 若过早结束等待，会在鉴权尚未完成时启动原生会话。
         }, 15000);
       };
       loginListener.onQRCodeLoginPollingStarted = () => {
         log(id, "[LOGIN] 轮询已开始");
       };
       log(id, "[LOGIN] 添加监听器...");
-      this.loginListener = proxied(loginListener);
-      this.loginService.addKernelLoginListener(this.loginListener);
-      log(id, "[LOGIN] 调用 connect...");
-      this.loginService.connect();
-      log(id, "[LOGIN] connect 完成，等待回调...");
+      const listener = this.loginListener = proxied(loginListener, () => !settled && !signal.aborted);
+      const remove = () => service.removeKernelLoginListener?.(listener);
+      const onRegistered = (result) => {
+        if (result === false) throw new Error("登录监听注册失败");
+        if (settled) return releaseListener(remove);
+        registered = true;
+        return service.connect();
+      };
+      signal.addEventListener("abort", abort, { once: true });
+      try {
+        const registration = service.addKernelLoginListener(listener);
+        const connection = registration?.then ? Promise.resolve(registration).then(onRegistered) : onRegistered(registration);
+        Promise.resolve(connection).catch(finish);
+      } catch (error) {
+        finish(error);
+      }
     });
   }
-  async attachExistingSession(dataPath) {
-    const id = this.botConfig.id;
-    const fsDebug = await import("fs");
-    const debugLogPath = dataPath + "/attach-debug.log";
-    const debugLog = (line) => {
+  async readAttachedAccount(service) {
+    const { signal } = this.sessionAbort;
+    const probes = [
+      () => attachedAccount({ uin: this.session.getSelfUin?.(), uid: this.session.getSelfUid?.() }),
+      async () => attachedAccount(await service?.getLoginedAccount?.()),
+      async () => activeLoginRecord(await service?.getLoginList?.()),
+      async () => {
+        const self = await this.wrapper?.NodeIKernelProfileService?.get?.()?.getSelfProfile?.(true);
+        return attachedAccount(self?.profile ?? self);
+      },
+      async () => attachedAccount(await service?.getAccountData?.(), true),
+      async () => attachedAccount(await service?.getLoginInfo?.(), true),
+    ];
+    for (const probe of probes) {
       try {
-        fsDebug.appendFileSync(debugLogPath, new Date().toISOString() + " " + line + "\n");
-      } catch {}
-    };
-    debugLog("=== attach start pid=" + process.pid + " type=" + (process.env.ELAINAQQ_PROCESS_TYPE || "?") + " argv=" + process.argv.slice(1, 3).join(" "));
-    // 复用 QQ UI 已创建/正在初始化的共享 wrapper session（nt_1）。
-    this.createSession();
-
-    // QQ UI 可能使用 nt_1 之外的 session 名。枚举常见名字，
-    // 找到 isSessionInitd()=true 的活动 session 并切换过去。
-    try {
-      const sessionApiEnum = this.wrapper?.NodeIQQNTWrapperSession;
-      if (typeof sessionApiEnum?.getNTWrapperSession === "function") {
-        for (const name of ["nt_1", "nt_2", "nt_3", "nt_0", "nt_4", "nt_5"]) {
-          try {
-            const candidate = sessionApiEnum.getNTWrapperSession(name);
-            if (!candidate) {
-              debugLog("[ATTACH] session " + name + ": null");
-              continue;
-            }
-            const initd = typeof candidate.isSessionInitd === "function" ? candidate.isSessionInitd() : false;
-            debugLog("[ATTACH] session " + name + ": initd=" + initd);
-          } catch (error) {
-            debugLog("[ATTACH] session " + name + " probe error: " + (error?.message || error));
-          }
-        }
+        signal.throwIfAborted();
+        const account = await waitForSession(signal, probe(), 5000, "读取当前账号");
+        if (account) return account;
+      } catch {
+        signal.throwIfAborted();
+        // 各版本支持的身份接口不同，单个接口未就绪时继续查询。
       }
-    } catch (error) {
-      debugLog("[ATTACH] session enumeration failed: " + (error?.message || error));
     }
+    return null;
+  }
+  async attachExistingSession() {
+    const id = this.botConfig.id;
+    const { signal } = this.sessionAbort;
+    // 启动时已创建 wrapper 会话。挂接模式复用 QQ UI 的会话，不再调用 initSession。
+    if (!this.session) this.createSession();
     if (!this.session) throw new Error("[ATTACH] 未获取到共享 wrapper session");
     // Hook 进程中 session 的 isSessionInitd 在部分 QQ 版本始终返回 false，
     // 不能因此阻塞启动数分钟；服务未挂载时由监听器/接口各自短轮询等待。
@@ -5279,6 +5465,7 @@ class QQInstance {
     let ready = false;
     const sessionApiEnum = this.wrapper?.NodeIQQNTWrapperSession;
     while (Date.now() < deadline) {
+      signal.throwIfAborted();
       try {
         if (typeof this.session.isSessionInitd === "function" && this.session.isSessionInitd()) {
           ready = true;
@@ -5293,7 +5480,6 @@ class QQInstance {
               if (!candidate || candidate === this.session) continue;
               const initd = typeof candidate.isSessionInitd === "function" ? candidate.isSessionInitd() : false;
               if (initd) {
-                debugLog("[ATTACH] found initialized session: " + name + " -> switching");
                 this.session = candidate;
                 this.sessionName = name;
                 ready = true;
@@ -5304,160 +5490,79 @@ class QQInstance {
           if (ready) break;
         }
       } catch {}
-      await new Promise((resolve) => setTimeout(resolve, 1000));
+      await delay(1000, undefined, { signal });
     }
     log(id, `[ATTACH] isSessionInitd=${ready ? "true" : "unavailable/timeout"}，继续等待登录态`);
-    debugLog("[ATTACH] wait loop done, ready=" + ready + " sessionName=" + (this.sessionName || "nt_1"));
-    // 无限轮询登录态（不超时 —— 超时退出会杀死整个 QQ 进程）。
-    let selfUin = "";
-    let selfUid = "";
-    let nick = "";
-    let probeAt = 0;
+    // 登录可等待用户扫码，停止时立即取消等待。
     while (true) {
+      signal.throwIfAborted();
+      let service = this.loginService;
       try {
-        const service = this.session.getLoginService?.() || this.wrapper?.NodeIKernelLoginService?.get?.();
-        if (!service) {
-          debugLog("[ATTACH] LoginService not ready; loginService methods=" + (this.session.getLoginService ? "session.getLoginService exists" : "no session.getLoginService"));
-        } else {
-          debugLog("[ATTACH] probing login service...");
-          const attempts = [
-            // 登录完成后稳定的信号源（不依赖登录中的瞬时列表）。
-            async () => {
-              const uidDirect = this.session?.getSelfUid?.() || this.session?.getSelfUin?.();
-              if (uidDirect) {
-                return { uin: this.session?.getSelfUin?.() || "", uid: uidDirect, nick: "" };
-              }
-              return null;
-            },
-            async () => {
-              const profileService = this.wrapper?.NodeIKernelProfileService?.get?.();
-              const self = await profileService?.getSelfProfile?.(true);
-              const info = self?.result || self?.profile || self;
-              if (info?.uin || info?.uid) return info;
-              return null;
-            },
-            async () => {
-              const list = await service.getLoginList?.();
-              try {
-                const fsD = await import("fs");
-                fsD.appendFileSync(dataPath + "/attach-debug.log", new Date().toISOString() + " getLoginList raw=" + JSON.stringify(list).slice(0, 1200) + "\n");
-              } catch {}
-              const raw = list?.result && typeof list.result === "object" && !Array.isArray(list.result) ? list.result : list;
-              const arr = raw?.LocalLoginInfoList || raw?.loginList || [];
-              const first = Array.isArray(arr) ? arr.find((item) => Number(item?.isLogin ?? item?.isLoginStatus ?? 0) === 1) || arr[0] : null;
-              return first;
-            },
-            () => service.getLoginedAccount?.(),
-            () => service.getAccountData?.(),
-            () => service.getLoginInfo?.(),
-          ];
-          for (const attempt of attempts) {
-            if (typeof attempt !== "function") continue;
-            try {
-              const account = await attempt.call(service);
-              const info = account?.result || account?.data || account;
-              selfUin = String(info?.uin || info?.account || info?.mainAccount || "");
-              selfUid = String(info?.uid || info?.userUid || info?.accountUid || info?.uidInCore || "");
-              nick = String(info?.nick || info?.nickName || info?.nickname || "");
-              if (selfUin && /^\d+$/.test(selfUin)) break;
-            } catch {}
-          }
-          if (Date.now() - probeAt > 30000) {
-            probeAt = Date.now();
-            debugLog("[ATTACH] probe: uin=" + (selfUin || "(empty)") + " uid=" + (selfUid || "(empty)") + " methods=" + Object.getOwnPropertyNames(Object.getPrototypeOf(service) || {}).filter((n) => /login|account/i.test(n)).join(","));
-          }
-        }
-      } catch {}
-      if (selfUin && /^\d+$/.test(selfUin)) break;
-      await new Promise((resolve) => setTimeout(resolve, 2000));
-    }
-    this.selfInfo = { uin: selfUin, uid: selfUid, nick };
-    log(id, "[ATTACH] selfInfo ready", selfUin);
-    this.loginService = this.session?.getLoginService?.()
-      || this.wrapper?.NodeIKernelLoginService?.get?.()
-      || this.loginService;
-    debugLog("[ATTACH] step begin");
-    const step = async (name, fn) => {
-      try {
-        await fn();
-        debugLog("[ATTACH] step ok: " + name);
-      } catch (error) {
-        debugLog("[ATTACH] step FAILED: " + name + " -> " + (error?.stack || error?.message || String(error)));
+        service = this.session.getLoginService?.() || service || this.wrapper?.NodeIKernelLoginService?.get?.();
+      } catch {
+        // UI 正在初始化时沿用启动时的登录服务。
       }
-    };
-    await step("initializeAfterSession", async () => { this.packetRuntime.initializeAfterSession(); });
-    // Hook 模式复用 QQ UI 的共享 session，绝不再次 init/startNT；否则会
-    // 重置原生 Msg/GroupService，导致消息和群接口全部失效。
-    debugLog("[ATTACH] reuse shared session; skip initSession/startNT ready=" + ready);
-    await step("registerMsgListener", async () => { await this.registerMsgListener(); });
-    await step("registerEventListeners", async () => { this.registerEventListeners(); });
-    // Hook 挂接完成后也不预热全部群成员，避免重新连接时触发批量请求。
-    this.botConfig.uin = this.selfInfo.uin;
-    this.botConfig.nickname = this.selfInfo.nick || this.selfInfo.uin;
-    botUinMap.set(this.botConfig.id, this.selfInfo.uin);
-    await step("setStatusOnline", async () => {
-      this.setStatus("online", {
-        loginUin: this.selfInfo.uin,
-        nickname: this.botConfig.nickname,
-      });
-    });
-    this.oneBotEventCallback?.(createLifecycleEvent(this.getSelfUin()));
-    this.startOneBotHeartbeat();
-    debugLog("[ATTACH] all steps done");
+      const account = await this.readAttachedAccount(service);
+      signal.throwIfAborted();
+      if (account) {
+        this.selfInfo = account;
+        this.loginService = service;
+        break;
+      }
+      await delay(2000, undefined, { signal });
+    }
+    await this.activateSession();
+    signal.throwIfAborted();
     this.startHistoryPolling();
   }
 
-  /** 兜底：session 收不到推送时，轮询历史消息检测红包（9.9.35 UI 不 init wrapper session） */
+  // 部分共享会话不推送消息。仅在配置了轮询群时启动定时器。
   startHistoryPolling() {
-    if (this.historyPollTimer) clearInterval(this.historyPollTimer);
-    let lastTs = Date.now() - 120_000;
-    this.historyPollTimer = setInterval(async () => {
-      try {
-        const service = this.getMsgService();
-        if (!service || typeof service.queryMsgsWithFilterEx !== "function") return;
-        const groups = this.pollGroups || [];
-        for (const group of groups) {
-          try {
-            const res = await service.queryMsgsWithFilterEx("0", "0", "0", {
-              chatInfo: { chatType: 2, peerUid: String(group.peerUid || ""), guildId: "" },
-              filterMsgType: [],
-              filterSendersUid: [],
-              filterMsgToTime: "0",
-              filterMsgFromTime: String(lastTs),
-              isReverseOrder: true,
-              isIncludeCurrent: true,
-              pageLimit: 40,
-            });
-            const msgList = Array.isArray(res?.msgList) ? res.msgList : [];
-            for (const msg of msgList) {
-              const ts = Number(msg?.msgTime || 0) * 1000;
-              if (ts > lastTs) lastTs = ts;
-            }
-            if (msgList.length) {
-              this.debugFileLog?.(`[POLL] group=${group.peerUid} msgs=${msgList.length}`);
-              await this.handleIncomingMessages(msgList, false);
-            }
-          } catch (error) {
-            this.debugFileLog?.("[POLL] query failed: " + (error?.message || error));
-            break;
-          }
+    const { signal } = this.sessionAbort;
+    if (signal.aborted) return;
+    this.historyPollingEnabled = true;
+    if (this.historyPollTimer || !this.pollGroups.length) return;
+    const timer = this.historyPollTimer = setInterval(() => {
+      if (signal.aborted || timer !== this.historyPollTimer) return;
+      // 仅跳过本群的未完成查询。删除、重新添加同一群时也会使用新的游标对象。
+      const jobs = this.pollGroups.filter((group) => !group.running).map(async (group) => {
+        const active = () => !signal.aborted && timer === this.historyPollTimer && this.pollGroups.includes(group);
+        try {
+          const service = this.getMsgService();
+          if (typeof service?.queryMsgsWithFilterEx !== "function") return;
+          await pollGroupHistory(group, service, active, (batch) => this.handleIncomingMessages(batch, false, false, active));
+        } catch (error) {
+          if (active()) logErr(this.botConfig.id, "[POLL] 查询群消息失败:", group.peerUid, error?.message || error);
         }
-      } catch {}
+      });
+      return Promise.all(jobs);
     }, 3000);
-    this.historyPollTimer.unref?.();
-    this.debugFileLog?.("[POLL] history polling started (3s interval)");
+    timer.unref?.();
   }
 
-  /** 供 manager 动态设置要轮询的群 */
   setPollGroups(groups) {
-    this.pollGroups = Array.isArray(groups)
-      ? groups.map((g) => ({ peerUid: String(g.peerUid || g.group_uid || ""), groupId: String(g.group_id || "") }))
-      : [];
-    this.debugFileLog?.("[POLL] groups set: " + JSON.stringify(this.pollGroups));
+    // 仅保留仍在轮询的会话及其游标，防止群列表更新后游标无限累积。
+    const previous = new Map(this.pollGroups.map((group) => [group.peerUid, group]));
+    const next = new Map();
+    for (const item of Array.isArray(groups) ? groups : []) {
+      const peerUid = String(item?.peerUid || item?.group_uid || "").trim();
+      if (!peerUid) continue;
+      next.set(peerUid, previous.get(peerUid) ?? { peerUid });
+    }
+    this.pollGroups = Array.from(next.values());
+    if (!this.pollGroups.length) {
+      clearInterval(this.historyPollTimer);
+      this.historyPollTimer = null;
+    } else if (this.historyPollingEnabled) {
+      this.startHistoryPolling();
+    }
+    return this.pollGroups.length;
   }
   /** QQNT session 初始化 */
   async initSession(dataPath) {
     const id = this.botConfig.id;
+    const { signal } = this.sessionAbort;
+    signal.throwIfAborted();
     if (!this.selfInfo) throw new Error("未登录");
     let guid = process.env["ELAINAQQ_DEVICE_GUID"] || "";
     if (!guid) {
@@ -5518,24 +5623,24 @@ class QQInstance {
     const sessionListener = this.sessionListener;
     await new Promise((resolve, reject) => {
       let settled = false;
-      const timer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        // 9.9.35+ 可能不回调 onOpentelemetryInit 但 session 已可用。
-        // 乐观成功：让后续 registerMsgListener 继续注册，由实际服务可用性判定。
-        resolve();
-      }, 5000);
       const finish = (error) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        signal.removeEventListener("abort", abort);
         if (error) reject(error);
         else resolve();
       };
+      const abort = () => finish(signal.reason);
+      // 旧版客户端可能没有遥测回调，后续仍需确认消息和群服务可用。
+      const timer = setTimeout(() => finish(), 5000);
+      signal.addEventListener("abort", abort, { once: true });
       sessionListener.onSessionInitComplete = (...args) => {
+        if (settled) return;
         log(id, "[会话] 初始化完成回调:", safeJson(args, 300));
       };
       sessionListener.onOpentelemetryInit = (info) => {
+        if (settled) return;
         log(id, "[会话] 遥测初始化回调:", safeJson(info, 500));
         if (info?.is_init) finish();
         else finish(new Error("session opentelemetry init failed"));
@@ -5548,6 +5653,7 @@ class QQInstance {
           this.sessionDispatcherAdapter,
           sessionListener
         );
+        signal.throwIfAborted();
         log(id, "[会话] 正在启动 QQNT 会话");
         if (this.startupSession && typeof this.startupSession.start === "function") {
           log(id, "[会话] 正在启动引导会话");
@@ -5566,13 +5672,12 @@ class QQInstance {
   }
   async registerMsgListener() {
     const id = this.botConfig.id;
-    if (this.msgListenerRegistered) return;
-    if (!this.session) {
-      log(id, "[消息] 会话为空，跳过");
-      return;
-    }
+    if (this.msgListener) return;
+    if (!this.session) throw new Error("QQNT 会话尚未就绪");
+    const { signal } = this.sessionAbort;
+    const service = await this.waitForService(this.getMsgService, "addKernelMsgListener");
+    signal.throwIfAborted();
     const self = this;
-    this.incomingMessageGate = new IncomingMessageGate();
     const listenerImpl = new MessageListener();
     listenerImpl.onLineDev = (clients) => {
       self.oneBotOnlineClients = Array.from(clients || []);
@@ -5595,6 +5700,7 @@ class QQInstance {
           isIncludeCurrent: true,
           pageLimit: 1,
         });
+        if (signal.aborted) return;
         const recalled = collectionValues(result?.msgList || result)
           .find((message) => self.getRecallElement(message));
         if (recalled) await self.emitRecallNotice(recalled);
@@ -5631,6 +5737,7 @@ class QQInstance {
     listenerImpl.onInputStatusPush = async (data) => {
       try {
         const userId = await self.resolveUin(String(data?.fromUin || ""));
+        if (signal.aborted) return;
         self.emitOneBotEvent({
           post_type: "notice",
           notice_type: "notify",
@@ -5646,14 +5753,19 @@ class QQInstance {
     };
     listenerImpl.onKickedOffLine = (kick) => {
       const reason = String(kick?.tipsDesc || kick?.message || "QQ 已离线");
-      self.emitOneBotEvent({
-        post_type: "notice",
-        notice_type: "bot_offline",
-        user_id: Number(self.getSelfUin()) || self.getSelfUin(),
-        tag: String(kick?.tipsTitle || kick?.title || "BotOfflineEvent"),
-        message: reason,
-      });
-      self.setStatus("offline", { error: reason });
+      try {
+        if (self.runtime.status === "online") {
+          self.emitOneBotEvent({
+            post_type: "notice",
+            notice_type: "bot_offline",
+            user_id: Number(self.getSelfUin()) || self.getSelfUin(),
+            tag: String(kick?.tipsTitle || kick?.title || "BotOfflineEvent"),
+            message: reason,
+          });
+        }
+      } finally {
+        void self.stop(reason);
+      }
     };
     listenerImpl.onSendMsgError = (...args) => {
       const raw = args.find((value) => value && typeof value === "object") || {};
@@ -5668,46 +5780,38 @@ class QQInstance {
         logErr(id, "[事件] 系统事件转换失败:", error?.message || error);
       });
     };
-    this.msgListener = proxied(listenerImpl);
-    try {
-      const service = await this.waitForMsgService(1500);
-      if (!service?.addKernelMsgListener) throw new Error("MsgService 尚未就绪");
-      service.addKernelMsgListener(this.msgListener);
-      this.msgListenerRegistered = true;
-      this.msgListenerRetryTimer = null;
-      log(id, `[消息] 消息监听注册成功，仅接收 ${this.incomingMessageGate.startedAt} 之后的实时消息`);
-    } catch (e) {
-      logErr(id, "[消息] 注册消息监听失败:", e.message);
-      if (this.runtime.status !== "offline" && !this.msgListenerRetryTimer) {
-        this.msgListenerRetryTimer = setTimeout(() => {
-          this.msgListenerRetryTimer = null;
-          void this.registerMsgListener();
-        }, 1000);
-        this.msgListenerRetryTimer.unref?.();
-      }
-    }
+    const listener = await this.subscribe(service, "Msg", listenerImpl, signal);
+    signal.throwIfAborted();
+    this.msgListener = listener;
+    log(id, `[消息] 消息监听注册成功，仅接收 ${this.incomingMessageGate.startedAt} 之后的实时消息`);
   }
-  async handleIncomingMessages(msgs, rememberInvites = false, live = false) {
+  async handleIncomingMessages(msgs, rememberInvites = false, live = false, active = () => true) {
     const id = this.botConfig.id;
     const gate = this.incomingMessageGate;
-    if (!gate) return;
+    if (!gate) return false;
+    let complete = true;
     const batch = Array.isArray(msgs) ? msgs : normalizeIncomingMessageBatch([msgs]);
-    this.debugFileLog?.(`[MSG] batch=${batch.length}`);
     const ignored = { history: 0, invalid_time: 0, duplicate: 0 };
     const jobs = [];
     for (const msg of batch) {
-      if (rememberInvites) this.rememberGroupInviteArk(msg);
+      // 在去重表记录消息前检查容量，保留上游重试的机会。
+      if (this.messageQueueFull()) {
+        complete = false;
+        break;
+      }
       const decision = gate.inspect(msg, { live });
       if (!decision.accept) {
         ignored[decision.reason] += 1;
         continue;
       }
-      const elements = msg.elements || [];
-      if (Number(msg?.msgType || 0) !== 1 && elements.length) {
-        // 红包绕过同会话消息转换队列，避免被图片、回复等慢消息阻塞。
-        this.emitRedPackets(msg, elements);
-      }
-      jobs.push(this.enqueueMessageWork(msg, () => this.handleMessage(msg), "[消息] 消息转换失败:"));
+      jobs.push(gate.delivery.run(decision.key, () => {
+        if (rememberInvites) this.rememberGroupInviteArk(msg);
+        const elements = msg.elements || [];
+        if (Number(msg?.msgType || 0) !== 1 && elements.length) {
+          this.emitRedPackets(msg, elements);
+        }
+        return this.enqueueMessageWork(msg, () => this.handleMessage(msg, false, active), "[消息] 消息转换失败:");
+      }));
     }
     const ignoredCount = ignored.history + ignored.invalid_time + ignored.duplicate;
     if (ignoredCount) {
@@ -5717,13 +5821,20 @@ class QQInstance {
         " (登录前=" + ignored.history + ", 时间无效=" + ignored.invalid_time + ", 重复=" + ignored.duplicate + ")"
       );
     }
-    await Promise.allSettled(jobs);
+    const results = await Promise.allSettled(jobs);
+    return complete && gate === this.incomingMessageGate
+      && results.every((result) => result.status === "fulfilled" && result.value);
   }
-  registerEventListeners() {
+  async registerEventListeners() {
+    const { signal } = this.sessionAbort;
+    const emit = (event) => {
+      if (!signal.aborted) this.emitOneBotEvent(event);
+    };
+    const groupService = await this.waitForService(this.getGroupService, "addKernelGroupListener");
+    signal.throwIfAborted();
     const id = this.botConfig.id;
-    const emit = (event) => this.emitOneBotEvent(event);
-
-    try {
+    const buddyService = this.session?.getBuddyService?.();
+    if (typeof buddyService?.addKernelBuddyListener === "function" && !this.buddyListener) {
       const buddy = new BuddyListener();
       buddy.onBuddyReqChange = async (payload) => {
         this.emitNativeEvent("buddy_requests", payload);
@@ -5733,8 +5844,10 @@ class QQInstance {
           logErr(id, "[事件] 清除好友请求未读数失败:", error?.message || error);
         }
         for (const request of Array.from(payload?.buddyReqs || []).slice(0, Number(payload?.unreadNums || 0))) {
+          if (signal.aborted) return;
           if (request?.isInitiator || (request?.isDecide && Number(request?.reqType) !== 13) || !request?.isUnread) continue;
           const userId = await this.resolveUin(String(request.friendUid || ""));
+          if (signal.aborted) return;
           if (!userId || userId === "0") {
             logErr(id, "[事件] 好友请求 UID 无法转换为 QQ: " + String(request.friendUid || ""));
             continue;
@@ -5753,19 +5866,15 @@ class QQInstance {
       buddy.onDoubtBuddyReqChange = async (payload) => {
         this.emitNativeEvent("doubt_buddy_requests", payload);
       };
-      this.buddyListener = proxied(buddy);
-      const buddyService = this.session?.getBuddyService?.();
-      if (!this.buddyListenerHandle) {
-        this.buddyListenerHandle = buddyService?.addKernelBuddyListener?.(this.buddyListener);
-      }
-    } catch (error) {
-      logErr(id, "[事件] 好友事件监听注册失败:", error?.message || error);
+      const listener = await this.subscribe(buddyService, "Buddy", buddy, signal);
+      signal.throwIfAborted();
+      this.buddyListener = listener;
     }
-
-    try {
+    if (!this.groupListener) {
       const group = new GroupListener();
       const handleGroupNotifies = async (_doubt, notifies) => {
         for (const notify of Array.from(notifies || [])) {
+          if (signal.aborted) return;
           const groupId = String(notify?.group?.groupCode || notify?.groupCode || "");
           const type = Number(notify?.type || 0);
           const status = Number(notify?.status || 0);
@@ -5780,6 +5889,7 @@ class QQInstance {
             ? await this.resolveGroupMemberUin(groupId, affectedUid)
             : ""));
           const operatorUid = String(notify?.actionUser?.uid || notify?.user2?.uid || "");
+          if (signal.aborted) return;
           if (groupId && affectedUid && operatorUid) {
             this.oneBotGroupOperators.set(groupId + ":" + affectedUid, operatorUid);
             while (this.oneBotGroupOperators.size > 1000) {
@@ -5837,19 +5947,9 @@ class QQInstance {
       group.onShutUpMemberListChanged = (groupCode, members) => {
         this.emitNativeEvent("group_shut_list", groupCode, members);
       };
-      this.groupListener = proxied(group);
-      const groupService = this.getGroupService();
-      if (!groupService?.addKernelGroupListener) throw new Error("GroupService 尚未就绪");
-      this.groupListenerHandle = groupService.addKernelGroupListener(this.groupListener);
-    } catch (error) {
-      logErr(id, "[事件] 群事件监听注册失败:", error?.message || error);
-      if (this.runtime.status !== "offline" && !this.eventListenerRetryTimer) {
-        this.eventListenerRetryTimer = setTimeout(() => {
-          this.eventListenerRetryTimer = null;
-          if (!this.groupListenerHandle) this.registerEventListeners();
-        }, 1500);
-        this.eventListenerRetryTimer.unref?.();
-      }
+      const listener = await this.subscribe(groupService, "Group", group, signal);
+      signal.throwIfAborted();
+      this.groupListener = listener;
     }
   }
   emitOneBotEvent(event) {
@@ -5858,6 +5958,7 @@ class QQInstance {
     this.oneBotEventCallback?.(createOneBotEvent(this.getSelfUin(), post_type, fields));
   }
   async handleSystemNotice(payload) {
+    const { signal } = this.sessionAbort;
     try {
       const event = decodeSystemNotice(payload);
       if (!event) return false;
@@ -5868,11 +5969,13 @@ class QQInstance {
       if (event.post_type === "request" && event.request_type === "group" && event.sub_type === "invite") {
         const inviterUid = String(event.inviter_uid || "");
         const invite = await this.takeGroupInviteArk(groupId, inviterUid);
+        if (signal.aborted) return false;
         if (!invite) {
           logErr(this.botConfig.id, "[事件] 群邀请未关联到 Ark 请求序号: group=" + groupId + ", inviter=" + inviterUid);
           return false;
         }
         const inviterUin = await this.resolveUin(inviterUid);
+        if (signal.aborted) return false;
         if (!inviterUin || inviterUin === "0") {
           logErr(this.botConfig.id, "[事件] 群邀请者 UID 无法转换为 QQ: " + inviterUid);
           return false;
@@ -5904,6 +6007,7 @@ class QQInstance {
         event.user_id = Number(this.getSelfUin()) || this.getSelfUin() || 0;
       } else if (event.notice_type === "group_increase" && !memberUid && groupId) {
         const candidate = await this.takeGroupIncreaseCandidate(groupId, operatorUid);
+        if (signal.aborted) return false;
         if (candidate) {
           memberUid = String(candidate.memberUid || "");
           operatorUid ||= String(candidate.operatorUid || "");
@@ -5917,6 +6021,7 @@ class QQInstance {
       }
       if (memberUid) {
         const userId = await this.resolveGroupMemberUin(groupId, memberUid);
+        if (signal.aborted) return false;
         if (event.notice_type === "group_increase" && (!userId || userId === "0")) {
           logErr(this.botConfig.id, `[事件] 入群成员 UID 无法转换为 QQ: group=${groupId}, uid=${memberUid}`);
           return false;
@@ -5925,6 +6030,7 @@ class QQInstance {
       }
       if (operatorUid) {
         const operatorId = await this.resolveGroupMemberUin(groupId, operatorUid);
+        if (signal.aborted) return false;
         event.operator_id = Number(operatorId) || operatorId || 0;
       } else if (["group_increase", "group_decrease"].includes(event.notice_type)) {
         event.operator_id = 0;
@@ -6028,6 +6134,7 @@ class QQInstance {
     return candidate;
   }
   async resolveGroupMemberUin(groupId, memberUid) {
+    const { signal } = this.sessionAbort;
     groupId = String(groupId || "");
     memberUid = String(memberUid || "");
     if (!memberUid) return "0";
@@ -6038,6 +6145,7 @@ class QQInstance {
       return this.rememberUin(memberUid, cachedMember.uin);
     }
     const userId = await this.resolveUin(memberUid);
+    if (signal.aborted) return "0";
     if (userId !== "0" || !groupId) return userId;
     const key = `${groupId}:${memberUid}`;
     const pending = this.oneBotGroupUinPending.get(key);
@@ -6051,6 +6159,7 @@ class QQInstance {
     }
   }
   async resolveGroupMemberUinUncached(groupId, memberUid) {
+    const { signal } = this.sessionAbort;
     let userId = "0";
     const service = this.getGroupService();
     if (typeof service?.getMemberInfo === "function") try {
@@ -6071,11 +6180,12 @@ class QQInstance {
       const member = collectionValues(infos).find(
         (value) => String(value?.uid || "") === String(memberUid),
       );
+      if (signal.aborted) return "0";
       if (member?.uin && String(member.uin) !== "0") return this.rememberUin(memberUid, member.uin);
       userId = await this.resolveUin(memberUid);
     } catch {
     }
-    if (userId === "0" && typeof service?.getAllMemberList === "function") {
+    if (!signal.aborted && userId === "0" && typeof service?.getAllMemberList === "function") {
       try {
         await this.queryGroupMemberList(groupId, { no_cache: true });
         userId = this.oneBotUidToUin.get(memberUid) || "0";
@@ -6122,10 +6232,11 @@ class QQInstance {
     };
   }
   async rememberGroupCard(groupCode, member, emitChange = true) {
+    const { signal } = this.sessionAbort;
     const groupId = String(groupCode || member?.groupCode || "");
     let userId = String(member?.uin || member?.user_id || "");
     if (!userId && member?.uid) userId = String(await this.resolveUin(String(member.uid)) || "");
-    if (!groupId || !userId) return false;
+    if (signal.aborted || !groupId || !userId) return false;
     const card = this.displayText(member?.cardName ?? member?.card ?? "");
     const key = groupId + ":" + userId;
     const previous = this.oneBotGroupCards.get(key);
@@ -6225,6 +6336,7 @@ class QQInstance {
     return seconds >= startedAt - 5;
   }
   async emitRecallNotice(message) {
+    const { signal } = this.sessionAbort;
     const element = this.getRecallElement(message);
     const revoke = element?.grayTipElement?.revokeElement;
     if (!revoke?.operatorUid) return false;
@@ -6250,6 +6362,7 @@ class QQInstance {
       event.group_id = Number(groupId) || groupId || 0;
       event.operator_id = Number(operatorId) || operatorId || 0;
     }
+    if (signal.aborted) return false;
     this.emitOneBotEvent(event);
     return true;
   }
@@ -6426,11 +6539,13 @@ class QQInstance {
     };
   }
   async handleMessageSideEvents(msg) {
+    const { signal } = this.sessionAbort;
     const elements = Array.from(msg.elements || []);
     const results = await Promise.allSettled([
       this.detectMessageGroupCard(msg),
       ...elements.map((element) => this.grayTipNotice(element, msg)),
     ]);
+    if (signal.aborted) return;
     for (const [index, result] of results.entries()) {
       if (result.status === "rejected") {
         logErr(this.botConfig.id, "[事件] 消息附属事件转换失败:", result.reason?.message || result.reason);
@@ -6442,20 +6557,36 @@ class QQInstance {
       if (this.rememberNotice(noticeKey)) this.emitOneBotEvent(notice);
     }
   }
-  async handleMessage(msg, forceSent = false) {
+  async reportMessage(event) {
+    const { signal } = this.sessionAbort;
+    if (signal.aborted || !this.oneBotEventCallback) return false;
+    try {
+      return await this.messageReports.run(String(event.message_id), async () => {
+        const result = await this.oneBotEventCallback(event);
+        return !signal.aborted && result !== false && result?.success !== false;
+      });
+    } catch (error) {
+      if (!signal.aborted) logErr(this.botConfig.id, "[消息] 事件同步失败:", error?.message || error);
+      return false;
+    }
+  }
+  async handleMessage(msg, forceSent = false, active = () => true) {
+    const { signal } = this.sessionAbort;
+    if (signal.aborted || !active()) return false;
     const elements = msg.elements || [];
     if (Number(msg?.msgType || 0) === 1 || !elements.length) return;
     const sideEvents = this.handleMessageSideEvents(msg);
-    const event = await this.toOneBotEvent(msg);
+    const event = await this.toOneBotEvent(msg, { signal });
+    if (signal.aborted || !active()) return false;
     if (!event) {
       await Promise.allSettled([sideEvents]);
-      return;
+      // 不支持的会话无需重试，已支持会话暂时缺少发送人或群信息时等待下一轮。
+      return ![1, 2, 100].includes(Number(msg.chatType));
     }
     if (forceSent) {
       event.post_type = "message_sent";
       event.message_sent_type = "self";
     }
-    const emitted = this.oneBotMessages.has(String(event.message_id));
     this.rememberOneBotMessage(event, nativeMessageKey(msg), msg);
     const forwardIds = [];
     for (const element of elements) {
@@ -6466,12 +6597,14 @@ class QQInstance {
     if (forwardIds.length) this.rememberForwardReference(msg, forwardIds);
     if (elements.some((element) => resolveReplyReference(element, msg))) {
       try {
-        await this.rememberReplyTargets(msg);
+        await this.rememberReplyTargets(msg, signal);
       } catch (error) {
         logErr(this.botConfig.id, "[消息] 回复目标缓存失败:", error?.message || error);
       }
     }
-    if (!emitted) this.oneBotEventCallback?.(event);
+    if (signal.aborted || !active()) return false;
+    const delivered = await this.reportMessage(event);
+    if (!delivered || signal.aborted) return false;
     if (Number(msg.chatType) === 2) {
       for (const element of elements) {
         const file = element?.fileElement;
@@ -6488,6 +6621,7 @@ class QQInstance {
       }
     }
     await Promise.allSettled([sideEvents]);
+    return !signal.aborted;
   }
   rememberOneBotMessage(event, nativeId = "", rawMessage = null) {
     const messageId = String(event.message_id);
@@ -6514,7 +6648,7 @@ class QQInstance {
         peerUid: String(msg?.peerUid || ""),
         peerUin: String(msg?.peerUin || ""),
         msgId: String(msg?.msgId || msg?.messageId || ""),
-        msgSeq: String(msg?.msgSeq || msg?.clientSeq || ""),
+        msgSeq: messageSequence(msg),
       },
     };
   }
@@ -6539,7 +6673,7 @@ class QQInstance {
     const seen = new Set();
     const appendMessage = (value) => {
       if (!value || typeof value !== "object" || seen.has(value)) return;
-      if (!Array.isArray(value.elements) && !value.msgId && !value.messageId && !value.msgSeq) return;
+      if (!Array.isArray(value.elements) && !value.msgId && !value.messageId && !messageSequence(value)) return;
       seen.add(value);
       messages.push(value);
     };
@@ -6560,7 +6694,8 @@ class QQInstance {
       return id && (id === nativeId || id === recordId || id === replyId);
     })
       || messages.find((message) => random && String(message?.msgRandom || "") === random)
-      || messages.find((message) => sequence && String(message?.msgSeq || message?.clientSeq || "") === sequence)
+      || messages.find((message) => sequence && messageSequence(message) === sequence)
+      || messages.find((message) => reference.clientSequence && String(message?.clientSeq || "") === reference.clientSequence)
       || null;
     return matched || (allowSingle && messages.length === 1 ? messages[0] : null);
   }
@@ -6575,7 +6710,7 @@ class QQInstance {
       peerUid: String(raw.peerUid || record.peerUid || parent.peerUid || peer.peerUid || ""),
       peerUin: String(raw.peerUin || record.peerUin || parent.peerUin || ""),
       msgId: String(raw.msgId || raw.messageId || record.msgId || record.messageId || reference.nativeId || ""),
-      msgSeq: String(raw.msgSeq || raw.clientSeq || record.msgSeq || reference.sequence || ""),
+      msgSeq: messageSequence(raw, record, reference),
       msgTime: String(raw.msgTime || record.msgTime || reference.msgTime || ""),
       msgRandom: String(raw.msgRandom || record.msgRandom || reference.msgRandom || ""),
       senderUin: String(raw.senderUin || record.senderUin || reference.senderUin || ""),
@@ -6674,8 +6809,9 @@ class QQInstance {
       ? this.normalizeReplyTarget(reference.record, context)
       : null;
   }
-  async cacheReplyTarget(reference, raw) {
-    const event = await this.toOneBotEvent(raw);
+  async cacheReplyTarget(reference, raw, signal) {
+    const event = await this.toOneBotEvent(raw, { signal });
+    if (signal.aborted) return null;
     const nativeId = nativeMessageKey(raw) || reference.nativeId;
     if (!event) {
       // 保留原生目标，后续 get_msg 仍可重新转换图片等媒体。
@@ -6692,22 +6828,23 @@ class QQInstance {
     this.rememberOneBotMessage(event, nativeId, raw);
     if (String(event.message_id) !== String(reference.messageId)) {
       this.rememberOneBotMessage(
-        { ...event, message_id: reference.messageId, message_seq: reference.messageId, real_id: reference.messageId },
+        { ...event, message_id: reference.messageId, real_id: reference.messageId },
         nativeId,
         raw,
       );
     }
     return event;
   }
-  async rememberReplyTargets(msg) {
+  async rememberReplyTargets(msg, signal) {
     for (const element of msg.elements || []) {
+      if (signal.aborted) return;
       const reference = resolveReplyReference(element, msg);
       if (!reference) continue;
       const context = this.replyTargetContext(reference, msg);
       this.rememberReplyTargetContext(context);
       const raw = await this.fetchReplyTarget(context);
-      if (raw) {
-        await this.cacheReplyTarget(reference, raw);
+      if (raw && !signal.aborted) {
+        await this.cacheReplyTarget(reference, raw, signal);
       }
     }
   }
@@ -6986,6 +7123,7 @@ class QQInstance {
       const file = String(pic.fileName || pic.filePath || pic.sourcePath || pic.fileUuid || "");
       const mediaId = this.encodeOneBotMediaId(msg, element, "image", pic);
       let url = await this.incomingImageUrl(pic);
+      options.signal?.throwIfAborted();
       if (!url && pic.sourcePath && fs.existsSync(String(pic.sourcePath))) {
         url = this.localFileUrl(pic.sourcePath);
       }
@@ -7010,6 +7148,7 @@ class QQInstance {
         url,
         file_size: pic.fileSize ?? "",
       };
+      options.signal?.throwIfAborted();
       this.rememberOneBotFile(pic, {
         ...data,
         file_id: mediaId || String(pic.fileUuid || element.elementId || file),
@@ -7189,6 +7328,10 @@ class QQInstance {
     const converted = await Promise.allSettled(
       Array.from(msg.elements || []).map((element) => this.oneBotElement(element, msg, options))
     );
+    options.signal?.throwIfAborted();
+    if (converted.length && converted.every((result) => result.status === "rejected")) {
+      throw converted[0].reason;
+    }
     const message = [];
     for (const result of converted) {
       if (result.status === "fulfilled") {
@@ -7200,18 +7343,10 @@ class QQInstance {
     const chatType = Number(msg.chatType || 0);
     if (![1, 2, 100].includes(chatType)) return null;
     let peerUin = String(msg.peerUin || "");
-    if (chatType === 100) {
-      try {
-        const tempInfo = await this.getMsgService()?.getTempChatInfo?.(
-          100, String(msg.senderUid || msg.peerUid || "")
-        );
-        peerUin = String(tempInfo?.tmpChatInfo?.groupCode || tempInfo?.groupCode || peerUin || "");
-      } catch {
-      }
-    } else if ((!peerUin || peerUin === "0") && msg.peerUid) {
+    if ((!peerUin || peerUin === "0") && msg.peerUid) {
       peerUin = await this.resolveUin(String(msg.peerUid));
     }
-    if (chatType !== 1 && (!peerUin || peerUin === "0")) return null;
+    if (chatType === 2 && (!peerUin || peerUin === "0")) return null;
     let senderUin = String(msg.senderUin || "");
     if ((!senderUin || senderUin === "0") && msg.senderUid) {
       senderUin = chatType === 2
@@ -7228,10 +7363,7 @@ class QQInstance {
       time: Number.parseInt(String(rawTime), 10) || Date.now(),
       message_type: isGroup ? "group" : "private",
       sub_type: isTempGroup ? "group" : isGroup ? "normal" : "friend",
-      message_id: messageId,
-      message_seq: messageId,
-      real_id: messageId,
-      real_seq: String(msg.msgSeq || ""),
+      ...messageIdentity(messageId, msg),
       user_id: Number(senderUin) || senderUin || 0,
       message,
       raw_message: this.toOneBotRawMessage(message).trim(),
@@ -7249,10 +7381,24 @@ class QQInstance {
     });
     const inlineKeyboard = extractInlineKeyboardButtons(msg.elements);
     if (inlineKeyboard.length) event._inline_keyboard = inlineKeyboard;
-    if (isGroup || isTempGroup) {
+    if (isGroup) {
       event.group_id = Number(peerUin) || peerUin;
-      if (isGroup) event.group_name = this.displayText(msg.peerName) || this.displayText(msg.groupName);
-      else event.temp_source = 0;
+      event.group_name = this.displayText(msg.peerName) || this.displayText(msg.groupName);
+    } else if (isTempGroup) {
+      // 临时会话中的来源群只作补充信息，不能覆盖用于排序和回复的私聊对端。
+      if (!isSelf) peerUin = senderUin;
+      if (!peerUin || peerUin === "0") return null;
+      event.temp_source = 0;
+      const peerUid = String(isSelf ? msg.peerUid || "" : msg.senderUid || msg.peerUid || "");
+      if (peerUid) {
+        try {
+          const info = await this.getMsgService()?.getTempChatInfo?.(100, peerUid);
+          const group = Number(info?.tmpChatInfo?.groupCode || info?.groupCode);
+          if (group > 0) event.group_id = group;
+        } catch {
+          // 查询来源群失败不影响收取私聊。
+        }
+      }
     }
     if (isSelf || !isGroup) {
       event.target_id = Number(peerUin) || peerUin || 0;
@@ -7261,109 +7407,72 @@ class QQInstance {
   }
 }
 
-const BOT_ID = process.env["ELAINAQQ_BOT_ID"] || "";
-const MANAGER_URL = process.env["ELAINAQQ_MANAGER_URL"] || "http://127.0.0.1:30010";
-const EMBEDDED = process.env["ELAINAQQ_EMBEDDED"] === "1";
-let shuttingDown = false;
-const lifecycleKeepAlive = setInterval(() => {}, 60_000);
-if (process.env["ELAINAQQ_WORKER_TEST"] === "1") lifecycleKeepAlive.unref?.();
-const _origLog = console.log.bind(console);
-const _origErr = console.error.bind(console);
-function _ts() {
-  return (/* @__PURE__ */ new Date()).toLocaleString("zh-CN", { hour12: false });
-}
-console.log = (...args) => _origLog(`[${_ts()}]`, ...args);
-console.error = (...args) => _origErr(`[${_ts()}]`, ...args);
-let instance = null;
-const managerChannel = new EmbeddedManagerChannel({
-  botId: BOT_ID,
-  managerUrl: MANAGER_URL,
-  managerToken: process.env["ELAINAQQ_MANAGER_TOKEN"] || "",
-  logger: (...args) => logErr(BOT_ID, ...args),
-});
-function embeddedBotConfig() {
-  return {
-    id: BOT_ID,
-    uin: process.env["ELAINAQQ_BOT_UIN"] || "",
-    nickname: "",
-    enabled: true
-  };
-}
-async function main() {
-  console.log(`[工作进程] 启动机器人编号=${BOT_ID}`);
-  console.log('[工作进程] 账号连接已准备');
-  if (!EMBEDDED) {
-    throw new Error("内置 QQ 只能由框架启动");
+// 仅实际运行的工作进程拥有控制通道和信号处理器。导入模块本身不修改宿主。
+const nodeRuntime = process.platform === "linux" && ["builtin", "node"].includes(process.env.ELAINAQQ_HEADLESS_RUNTIME);
+async function startWorker() {
+  const id = process.env.ELAINAQQ_BOT_ID;
+  if (!id) throw new Error("缺少 ELAINAQQ_BOT_ID 环境变量");
+  if (nodeRuntime && (typeof fetch !== "function" || typeof FormData !== "function")) {
+    throw new Error("Node.js 缺少内置 fetch 或 FormData，请使用 Node.js 22 或 24");
   }
-  if (!BOT_ID) {
-    console.error("[工作进程] 缺少 ELAINAQQ_BOT_ID 环境变量");
-    process.exit(1);
-  }
-  const botConfig = embeddedBotConfig();
   const qqPath = findQQPath();
   const qqInfo = getQQInfo(qqPath);
   const wrapper = loadWrapper(qqPath, qqInfo.version);
-  console.log(`[工作进程] 原生封装已加载，QQ ${qqInfo.version}`);
-  instance = new QQInstance(botConfig, qqInfo, wrapper, "");
-  managerChannel.attach(instance);
-  void managerChannel.start();
-  try {
-    await instance.start();
-    process.exitCode = 0;
-  } catch (e) {
-    console.error("[工作进程] QQ 启动失败:", e.message);
-    try {
-      await instance?.stop();
-    } catch (stopError) {
-      console.error("[工作进程] QQ 失败清理异常:", stopError?.message || stopError);
-    }
-    managerChannel.stop();
-    setTimeout(() => process.exit(1), 500);
-  }
-}
-process.on("SIGTERM", async () => {
-  shuttingDown = true;
-  console.log("[工作进程] 收到 SIGTERM");
-  managerChannel.stop();
-  clearInterval(lifecycleKeepAlive);
-  if (instance) await instance.stop();
-  process.exit(0);
-});
-process.on("SIGINT", async () => {
-  shuttingDown = true;
-  managerChannel.stop();
-  clearInterval(lifecycleKeepAlive);
-  if (instance) await instance.stop();
-  process.exit(0);
-});
-process.on("uncaughtException", (error) => {
-  console.error("[工作进程] 未捕获异常:", error?.stack || error);
-});
-process.on("unhandledRejection", (reason) => {
-  console.error("[工作进程] 未处理的 Promise 异常:", reason?.stack || reason);
-});
-process.on("beforeExit", (code) => {
-  if (!shuttingDown && process.env["ELAINAQQ_WORKER_TEST"] !== "1") {
-    console.error("[工作进程] 事件循环意外结束，退出码: " + code);
-  }
-});
-if (process.env["ELAINAQQ_WORKER_TEST"] !== "1") {
-  // Hook 启动模式下 QQ 的多个 Electron 子进程都会加载 wrapper.node，
-  // 但只有主进程（utility 之上的 browser 主进程）应运行 bridge。
-  const processType = String(process.env["ELAINAQQ_PROCESS_TYPE"] || "");
-  const isMain = !processType || processType === "browser" || processType === "main";
-  if (!isMain) {
-    console.log(`[工作进程] 跳过非主进程 (type=${processType})`);
-  } else if (globalThis.__ELAINAQQ_BRIDGE_STARTED__) {
-    console.log("[工作进程] bridge 已在当前进程启动，跳过重复加载");
-  } else {
-    globalThis.__ELAINAQQ_BRIDGE_STARTED__ = true;
-    main().catch((e) => {
-      console.error("[工作进程] 启动失败:", e);
-      clearInterval(lifecycleKeepAlive);
+  const botConfig = { id, uin: process.env.ELAINAQQ_BOT_UIN || "", nickname: "", enabled: true };
+  const instance = new QQInstance(botConfig, qqInfo, wrapper, "");
+  const channel = new EmbeddedManagerChannel({
+    botId: id,
+    managerUrl: process.env.ELAINAQQ_MANAGER_URL || "http://127.0.0.1:30010",
+    managerToken: process.env.ELAINAQQ_MANAGER_TOKEN || "",
+    logger: (...args) => logErr(id, ...args),
+  });
+  const startChannel = () => {
+    channel.attach(instance);
+    void channel.start();
+  };
+  const close = async () => {
+    process.off("SIGTERM", shutdown);
+    process.off("SIGINT", shutdown);
+    channel.stop();
+    await instance.stop();
+  };
+  const shutdown = () => {
+    void close().then(() => process.exit(0), (error) => {
+      logErr(id, "[工作进程] 关闭失败:", error);
       process.exit(1);
     });
+  };
+  // Electron 自己处理退出信号，只有独立 Node 进程需要安装信号处理器。
+  if (nodeRuntime && !process.versions.electron) {
+    process.once("SIGTERM", shutdown);
+    process.once("SIGINT", shutdown);
   }
+  try {
+    if (nodeRuntime) {
+      // 登录服务确认可用后再开始轮询，避免失败的实例消费后续命令。
+      await instance.start(() => {
+        process.stdout.write("\nELAINAQQ_NODE_READY\n");
+        startChannel();
+      });
+    } else {
+      startChannel();
+      await instance.start();
+    }
+  } catch (error) {
+    await close();
+    throw error;
+  }
+}
+
+const processType = process.env.ELAINAQQ_PROCESS_TYPE || process.type || "";
+if (process.env.ELAINAQQ_EMBEDDED === "1" && process.env.ELAINAQQ_WORKER_TEST !== "1"
+    && ["", "browser", "main"].includes(processType) && !globalThis.__ELAINAQQ_BRIDGE_STARTED__) {
+  globalThis.__ELAINAQQ_BRIDGE_STARTED__ = true;
+  startWorker().catch((error) => {
+    delete globalThis.__ELAINAQQ_BRIDGE_STARTED__;
+    console.error("[工作进程] 启动失败:", error);
+    if (nodeRuntime || !process.versions.electron) process.exit(1);
+  });
 }
 
 export { QQInstance };

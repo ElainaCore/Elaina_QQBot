@@ -2,11 +2,14 @@
 
 import asyncio
 import os
+from pathlib import Path
 from weakref import WeakValueDictionary
 
 from aiohttp import web
 
 from core.foundation.archives import is_within
+from core.foundation.python_source import valid_extension_path
+from core.plugins.identity import ENTRY_FILE
 
 _app = None
 _base_dir = ''
@@ -35,6 +38,24 @@ def get_mm():
 
 def plugins_dir() -> str:
     return os.path.join(_base_dir, 'plugins')
+
+
+def plugin_source_parts(directory: str, filename: str) -> tuple[str, str]:
+    """嵌套目录下的子模块使用所属插件的入口和写锁。"""
+    name, _, subdir = directory.replace('\\', '/').partition('/')
+    return name, os.path.join(subdir, filename)
+
+
+def plugin_source_target(root: str, directory: str, filename: str) -> Path:
+    """新插件必须先有入口。已有入口的插件可以继续添加独立的子模块。"""
+    if not valid_extension_path(root, directory):
+        raise PermissionError('无效插件目录')
+    folder = Path(root) / directory
+    entry = folder / ENTRY_FILE
+    requested = folder / filename
+    if not is_within(str(folder), str(requested)) or not is_within(str(folder), str(entry)):
+        raise PermissionError('无效插件文件名')
+    return requested if entry.is_file() else entry
 
 
 def modules_dir() -> str:

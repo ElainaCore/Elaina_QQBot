@@ -33,19 +33,58 @@ Windows 兼容包来自[归档发布页](https://github.com/Rodert/qq-versions/r
 
 “独立安装”将桌面版解包到 `data/qq/client/windows_x64_latest/`，保留系统 QQ 和框架的兼容版。面板会显示桌面客户端的可执行文件路径。该版本不在内置账号列表中，也没有经过进程接入验证。已安装其他版本时，请先检查面板识别的实际构建号。Windows 解包后切换目录时遇到临时文件占用会等待重试。持续返回 `WinError 5` 时，请检查安装目录权限以及对应私有客户端是否还在运行。
 
-Linux 会根据 CPU 架构和发行版选包。在 RPM 系统上需要 `bsdtar`，或者同时安装 `rpm2cpio` 和 `cpio`。没有这些工具时，框架会选用可直接解包的 DEB。安装器只将客户端提取到项目目录。图形库、音频库、字体和显示服务仍由系统提供。
+Linux 会根据 CPU 架构和发行版选包。在 RPM 系统上需要 `bsdtar`，或者同时安装 `rpm2cpio` 和 `cpio`。没有这些工具时，框架会选用可直接解包的 DEB。安装器只将客户端提取到项目目录。
 
-Debian / Ubuntu 无桌面环境可以先安装常用运行依赖。按发行版选用可用的软件包名称，新版本可能提供带 `t64` 后缀的包。
+### Electron 启动与登录
+
+框架在隔离副本中安装 Electron 入口，保留原入口备份。桥接与客户端通过 CommonJS 缓存复用已加载的模块。Windows 的 `embedded_qq.single_process` 默认关闭，开启后会给框架启动的 QQ 添加 `--single-process`。部分客户端版本在单进程模式下无法正常登录，遇到问题时请关闭该选项。
+
+历史登录列表中只有明确标记为已登录的账号才会被采用。扫码可持续等待。确认账号后，群服务和消息服务各有最多 15 秒的就绪等待时间，两类监听器注册完成后才会上报在线。退出登录或停止账号会取消等待，旧会话迟到的结果不能让账号重新上线。
+
+共享会话启用群历史轮询时，各群独立查询和翻页。消息按时间顺序交付，整批转换和上报成功后才推进该群游标。失败时下一轮重试，已成功上报的消息在去重窗口内跳过。移除群会停止该群后续交付，重新添加时使用新游标。
+
+群列表查询会合并相同请求，普通查询和强制刷新依次执行。部分 QQ 版本的回调不含请求编号，若请求超时后才收到回调，客户端无法可靠判定该结果属于哪次查询。
+
+### Linux 无桌面部署
+
+内置 QQ 默认先用 QQ 自带的 Node.js 运行桥接，**无需预装系统 Node.js、桌面或 Xvfb**。框架在客户端隔离副本中以无头模式启动 Electron，仍需安装它依赖的系统动态库。首次启动时请为隔离副本预留一份 QQ 安装目录的空间，同一版本的多个账号可复用该副本。
+
+已有配置无需修改。可在 `config/settings.yaml` 的 `embedded_qq` 下设置 `linux_runtime`，下次启动账号时生效。若已指定 `embedded_qq.command`，框架优先执行该命令。
+
+| `linux_runtime` | 启动行为 |
+| --- | --- |
+| `auto`（默认） | 按 `builtin` → `node` → `electron` 的顺序尝试，跳过不可用的运行时。 |
+| `builtin` | 只用 QQ 自带的 Electron 和 Node.js，无需显示服务。 |
+| `node` | 只用系统 Node.js 直接加载 QQ 的 `wrapper.node`，无需显示服务或客户端副本。 |
+| `electron` | 只用桌面兼容模式。优先复用 `DISPLAY` 或 `WAYLAND_DISPLAY`，无桌面时启动 Xvfb。 |
+
+`builtin` 和 `node` 各自最多等待 15 秒让登录服务初始化。仅 `auto` 会在初始化失败或超时时切换模式。进入登录流程后，扫码等待、登录失败和掉线都不会触发切换。各模式沿用同一账号目录，账号状态中的 `runtime_mode` 显示实际启动方式。
+
+#### Debian 12 依赖
+
+按所用模式安装，其他发行版请按实际包名调整。默认的 `builtin` 和桌面兼容模式 `electron` 使用以下常用依赖。
 
 ```bash
 sudo apt-get update
-sudo apt-get install -y xvfb xauth x11-utils dbus-x11 libgtk-3-0 libnotify4 \
-  libnss3 libxss1 libxtst6 xdg-utils libatspi2.0-0 libuuid1 libsecret-1-0 \
-  fonts-noto-cjk libgbm1 libasound2 libdrm2 libxkbcommon0 libgl1 \
-  libgl1-mesa-dri usbutils
+sudo apt-get install -y libgtk-3-0 libnotify4 libnss3 libxss1 libxtst6 \
+  libx11-xcb1 libatspi2.0-0 libuuid1 libsecret-1-0 libcups2 libgssapi-krb5-2 \
+  libgbm1 libasound2 libdrm2 libxkbcommon0 libgl1 libgl1-mesa-dri \
+  fonts-noto-cjk xdg-utils usbutils
 ```
 
-已有桌面时框架复用 `DISPLAY` 或 `WAYLAND_DISPLAY`。无桌面时需要 `Xvfb`，在 Fedora 系发行版中通常来自 `xorg-x11-server-Xvfb`。请使用独立的普通用户运行框架。只下载或解包成功不能证明桌面会话、系统库和扫码登录可用。
+如果选用 `node` 或希望保留这条备用路径，推荐安装与系统架构一致的 Node.js 22 或 24，并为 QQ 原生模块安装以下动态库。请确认框架运行用户的 `PATH` 中能找到 `node` 或 `nodejs`。
+
+```bash
+sudo apt-get update
+sudo apt-get install -y libstdc++6 libx11-6 libx11-xcb1 libxext6 libuuid1 \
+  zlib1g libgcc-s1 libgssapi-krb5-2 libgcrypt20 libgnutls30
+```
+
+仅在无桌面服务器上使用 `electron` 兼容模式时需要额外安装 Xvfb。Fedora 系发行版通常使用 `xorg-x11-server-Xvfb`。
+
+```bash
+sudo apt-get install -y xvfb xauth x11-utils dbus-x11
+```
 
 ### 升级、回退和排错
 
@@ -56,10 +95,13 @@ sudo apt-get install -y xvfb xauth x11-utils dbus-x11 libgtk-3-0 libnotify4 \
 5. 若报告 `error while loading shared libraries`，检查退出信息里的库名。也可对已通过校验的私有客户端运行下列命令，再根据发行版补齐缺少的包。
 
 ```bash
+# 各模式共用的 QQ 原生模块
+ldd data/qq/client/linux_x64_deb/opt/QQ/resources/app/wrapper.node | grep 'not found'
+# builtin 和 electron 还需要检查 QQ 可执行文件
 ldd data/qq/client/linux_x64_deb/opt/QQ/qq | grep 'not found'
 ```
 
-`linux_x64_deb` 是示例版本键。其他系统请从面板的当前客户端路径取得实际文件名。客户端安装目录为 `data/qq/client/`，运行副本位于 `data/qq/runtime/`。为安装包、解包和副本预留足够空间。卸载私有客户端不会清理外部安装、运行副本或账号会话。账号目录默认在 `data/qq/<账号标识>/`，可以通过 `embedded_qq.data_dir` 修改。不要将两个账号指向同一目录。
+`linux_x64_deb` 是示例版本键。其他系统请从面板的当前客户端路径取得实际文件名。客户端安装目录为 `data/qq/client/`，Electron 运行副本位于 `data/qq/runtime/`。为安装包、解包和副本预留足够空间。卸载私有客户端不会清理外部安装、运行副本或账号会话。账号目录默认在 `data/qq/<账号标识>/`，可以通过 `embedded_qq.data_dir` 修改。不要将两个账号指向同一目录。
 
 ## Lagrange 与签名服务
 

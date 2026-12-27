@@ -16,11 +16,13 @@ from aiohttp import BodyPartReader, web
 
 from core.foundation.archives import is_within, safe_extractall
 from core.foundation.tasks import finish_in_thread
+from core.plugins.identity import ENTRY_FILE
 from web.tools._common import create_temporary
 from web.tools._plugin_mgr import context
 
 MAX_SOURCE_UPLOAD = 2 * 1024 * 1024
 MAX_ARCHIVE_UPLOAD = 128 * 1024 * 1024
+_SINGLE_FILE_DIRECTORY = 'alone'
 
 
 class UploadTooLargeError(ValueError):
@@ -63,22 +65,42 @@ def _remove_path(path: str) -> None:
         os.remove(path)
 
 
-def _install_source(upload_path: str, plugins_root: str, directory: str, filename: str) -> str:
-    plugins_root = os.path.realpath(plugins_root)
-    target_dir = os.path.realpath(os.path.join(plugins_root, directory))
-    if not is_within(plugins_root, target_dir):
-        raise PermissionError('无效目录')
-    os.makedirs(target_dir, exist_ok=True)
-    safe_name = _safe_component(filename, 'plugin.py')
-    if not safe_name.endswith('.py'):
-        safe_name += '.py'
-    destination = os.path.join(target_dir, safe_name)
-    base, index = os.path.splitext(safe_name)[0], 1
-    while os.path.exists(destination):
-        destination = os.path.join(target_dir, f'{base}_{index}.py')
+def _check_source(path: Path, filename: str) -> None:
+    try:
+        compile(path.read_bytes(), filename, 'exec', dont_inherit=True)
+    except SyntaxError as error:
+        raise ValueError(f'{filename} 第 {error.lineno} 行语法错误: {error.msg}') from error
+
+
+def _publish_source(upload_path: str, root: str, directory: str, filename: str) -> Path:
+    target = context.plugin_source_target(root, directory, filename)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    destination = target
+    index = 1
+    while os.path.lexists(destination):
+        destination = target.with_name(f'{target.stem}_{index}.py')
         index += 1
     os.replace(upload_path, destination)
     return destination
+
+
+async def _install_source(upload_path: str, root: str, directory: str, filename: str) -> Path:
+    await asyncio.to_thread(_check_source, Path(upload_path), filename)
+    stem = _safe_component(Path(filename).stem, 'plugin')
+    # 省略目录始终创建独立插件。旧面板显式传入 alone 时保留已有插件的子模块用法。
+    standalone = not directory or (
+        directory == _SINGLE_FILE_DIRECTORY and not await asyncio.to_thread((Path(root) / directory / ENTRY_FILE).is_file)
+    )
+    name, relative = context.plugin_source_parts(stem if standalone else directory, f'{stem}.py')
+    index = 1
+    while True:
+        folder = Path(root) / name
+        async with context.extension_lock(folder):
+            if standalone and (os.path.normcase(name) == _SINGLE_FILE_DIRECTORY or await asyncio.to_thread(os.path.lexists, folder)):
+                name = f'{stem}_{index}'
+                index += 1
+                continue
+            return await finish_in_thread(_publish_source, upload_path, root, name, relative)
 
 
 def _extract_extension(upload_path: str, root: Path) -> Path:
@@ -89,13 +111,10 @@ def _extract_extension(upload_path: str, root: Path) -> Path:
         safe_extractall(archive, str(root), max_size=512 * 1024 * 1024)
     children = [p for p in root.iterdir() if p.name != '__MACOSX']
     staged = children[0] if len(children) == 1 and children[0].is_dir() else root
-    entry = staged / 'main.py'
+    entry = staged / ENTRY_FILE
     if not entry.is_file():
         raise ValueError('压缩包中未找到 main.py')
-    try:
-        compile(entry.read_bytes(), str(entry), 'exec', dont_inherit=True)
-    except SyntaxError as error:
-        raise ValueError(f'main.py 第 {error.lineno} 行语法错误: {error.msg}') from error
+    _check_source(entry, entry.name)
     return staged
 
 
@@ -138,7 +157,7 @@ async def _install_archive(upload_path, filename, *, module):
 async def handle_upload_plugin(request: web.Request):
     reader = await request.multipart()
     upload_path = filename = None
-    directory = 'alone'
+    directory = ''
     try:
         async for raw_field in reader:
             field = cast(BodyPartReader, raw_field)
@@ -152,7 +171,7 @@ async def handle_upload_plugin(request: web.Request):
                 limit = MAX_SOURCE_UPLOAD if suffix == '.py' else MAX_ARCHIVE_UPLOAD
                 upload_path, _ = await _save_part(field, suffix, limit)
             elif field.name == 'directory':
-                directory = (await field.text()).strip() or 'alone'
+                directory = (await field.text()).strip()
 
         if not upload_path or not filename:
             return web.json_response({'success': False, 'message': '没有文件'}, status=400)
@@ -160,15 +179,18 @@ async def handle_upload_plugin(request: web.Request):
         plugins_root = context.plugins_dir()
         if filename.lower().endswith('.py'):
             try:
-                destination = await finish_in_thread(_install_source, upload_path, plugins_root, directory, filename)
+                destination = await _install_source(upload_path, plugins_root, directory, filename)
             except PermissionError as error:
                 return web.json_response({'success': False, 'message': str(error)}, status=403)
             upload_path = None
+            relative = destination.relative_to(plugins_root)
             return web.json_response(
                 {
                     'success': True,
-                    'message': f'上传成功: {os.path.basename(destination)}',
-                    'path': destination.replace('\\', '/'),
+                    'message': f'已上传 {relative.as_posix()}',
+                    'plugin_name': relative.parts[0],
+                    'filename': destination.name,
+                    'path': destination.as_posix(),
                 }
             )
 

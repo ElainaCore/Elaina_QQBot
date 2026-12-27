@@ -20,11 +20,13 @@ from core.foundation.tasks import finish_before_cancel, finish_in_thread
 from core.protocols.onebot.cache import MessageCache
 from core.protocols.onebot.contract import Channel, normalize_int
 from core.protocols.onebot.event import normalize_event
+from core.protocols.onebot.identity import explicit_message_sequence
 from core.protocols.onebot.identity import (
     message_id as build_message_id,
 )
+from core.protocols.onebot.message import resolve_send_message_type
 from core.protocols.onebot.protocol import action_failed, action_ok
-from core.runtime.embedded.packet import build_inline_keyboard_click_packet
+from core.runtime.embedded.packet import build_inline_keyboard_click_packet, normalize_packet_response
 from core.runtime.qlinux.actions import admin_action
 from core.runtime.qlinux.message_codec import to_segments
 from core.runtime.qlinux.runner import (
@@ -40,6 +42,25 @@ log = logging.getLogger('ElainaQQ.qlinux')
 _RESUMABLE = {'online', 'connecting', 'reconnecting', 'resume_pending'}
 _RESUME_DELAY = 10
 _RESUME_COOLDOWN = 300
+
+
+def _packet_result(result) -> dict:
+    """runner 的原生回包把状态码和正文放在同一层，旧版也可能直接返回 OneBot 响应。"""
+    response = result if isinstance(result, dict) and 'status' in result else action_ok(result or {})
+    return normalize_packet_response(response)
+
+
+def _runner_sequence(data: dict) -> int:
+    """QLinux 的历史动作和回执还接受 seq。"""
+    return max(0, explicit_message_sequence(data) or normalize_int(data.get('seq')))
+
+
+def _requested_message_id(params: dict) -> int:
+    """兼容旧客户端带会话前缀的消息 ID。"""
+    for key in ('message_id', 'messageId'):
+        if value := normalize_int(str(params.get(key) or '').rsplit(':', 1)[-1]):
+            return value
+    return 0
 
 
 class QLinuxManager:
@@ -1004,24 +1025,40 @@ class QLinuxManager:
             if action == 'get_msg':
                 # 缓存读取不需要启动协议端。
                 scope = str(self._accounts.get(bot_id, {}).get('uin') or bot_id)
-                cached = self._message_cache.get(normalize_int(params.get('message_id')), scope)
+                cached = self._message_cache.get(_requested_message_id(params), scope)
                 return action_ok(cached) if cached else action_failed('消息不存在', 1404)
+            if action in {'send_msg', 'send_forward_msg'}:
+                kind = resolve_send_message_type(action, params)
+                if not kind:
+                    return action_failed('message_type 必须是 group 或 private', 1400)
+                action = f'send_{kind}_msg' if action == 'send_msg' else f'send_{kind}_forward_msg'
+            if action in {'click_inline_keyboard_button', 'set_group_todo', 'set_msg_emoji_like', 'set_group_reaction', 'delete_msg'}:
+                sequence, cached = self._message_reference(bot_id, params)
+                if not sequence:
+                    if _requested_message_id(params) and not cached:
+                        return action_failed('消息不存在', 1404)
+                    return action_failed('缺少有效的消息序号', 1400)
             # runner 可能在两次动作之间退出；先走统一启动/恢复路径，
             # 避免 `_rpc` 暂时为空时绕过自动重启。
             await self.ensure_started()
             self._rpc_or_raise()
-            if action in {'send_group_msg', 'send_private_msg'}:
-                segs = params.get('message', [])
-                target_key = 'group_uin' if action == 'send_group_msg' else 'friend_uin'
-                param_key = 'group_id' if action == 'send_group_msg' else 'user_id'
-                result = await self._call_runner('msg.send.segments', {
-                    'bot_id': bot_id, target_key: int(params.get(param_key, 0)),
-                    'segments': await self._ob_to_segments(segs)})
+            if action in {'send_group_msg', 'send_private_msg', 'send_group_forward_msg', 'send_private_forward_msg'}:
+                is_group = action in {'send_group_msg', 'send_group_forward_msg'}
+                target_key = 'group_uin' if is_group else 'friend_uin'
+                target_id = int(params.get('group_id' if is_group else 'user_id', 0))
+                recipient = {'bot_id': bot_id, target_key: target_id}
+                if action in {'send_group_forward_msg', 'send_private_forward_msg'}:
+                    segs = params.get('messages') or []
+                    result = await self._call_runner('msg.send.forward', {**recipient, 'messages': segs})
+                else:
+                    segs = params.get('message', [])
+                    result = await self._call_runner('msg.send.segments', {**recipient, 'segments': await self._ob_to_segments(segs)})
+                # 普通消息和合并转发的回执共用同一套 ID、会话和序号映射。
                 response = result if isinstance(result, dict) else {}
-                sequence = normalize_int(response.get('sequence') or response.get('seq'))
-                target_id = normalize_int(params.get(param_key))
+                if response.get('status') == 'failed':
+                    return response
+                sequence = _runner_sequence(response)
                 scope = str(self._accounts.get(bot_id, {}).get('uin') or bot_id)
-                is_group = action == 'send_group_msg'
                 message_id = normalize_int(response.get('message_id'))
                 if sequence and not message_id:
                     message_id = build_message_id(
@@ -1059,11 +1096,8 @@ class QLinuxManager:
                     if 'unknown method: packet.send' not in str(exc).lower():
                         raise
                     return action_failed('当前 QLinux runner 不支持原始发包，请升级 runner', 1405)
-                return action_ok(result or {})
+                return _packet_result(result)
             if action == 'click_inline_keyboard_button':
-                sequence = self._message_sequence(bot_id, params)
-                if sequence <= 0:
-                    return action_failed('点击按钮缺少有效的消息序号', 1400)
                 packet = build_inline_keyboard_click_packet(
                     params.get('group_id'),
                     params.get('bot_appid'),
@@ -1082,37 +1116,7 @@ class QLinuxManager:
                     if 'unknown method: packet.send' not in str(exc).lower():
                         raise
                     return action_failed('当前 QLinux runner 不支持按钮发包，请升级 runner', 1405)
-                if isinstance(result, dict) and result.get('status') == 'failed':
-                    return result
-                return action_ok(result or {})
-            if action == 'send_msg':
-                message_type = str(params.get('message_type') or '')
-                if message_type == 'group' or (not message_type and params.get('group_id')):
-                    return await self.handle_action(bot_id, 'send_group_msg', params)
-                return await self.handle_action(bot_id, 'send_private_msg', params)
-            if action in {'send_group_forward_msg', 'send_private_forward_msg', 'send_forward_msg'}:
-                is_group = action == 'send_group_forward_msg' or (
-                    action == 'send_forward_msg' and bool(params.get('group_id'))
-                )
-                rpc_params = {
-                    'bot_id': bot_id,
-                    'messages': params.get('messages') or [],
-                }
-                if is_group:
-                    rpc_params['group_uin'] = int(params.get('group_id', 0))
-                else:
-                    rpc_params['friend_uin'] = int(params.get('user_id', 0))
-                result = await self._call_runner('msg.send.forward', rpc_params)
-                sequence = int((result or {}).get('sequence', 0) or 0)
-                target_id = int((params.get('group_id') if is_group else params.get('user_id')) or 0)
-                uin = int(self._accounts.get(bot_id, {}).get('uin', 0) or 0)
-                message_id = build_message_id(
-                    sequence,
-                    group_id=target_id if is_group else None,
-                    peer_id=target_id,
-                    self_id=uin,
-                )
-                return action_ok({'message_id': message_id, 'seq': sequence})
+                return _packet_result(result)
             if action == 'get_login_info':
                 result = await self._call_runner('bot.info', {'bot_id': bot_id})
                 acc = self._accounts.get(bot_id, {})
@@ -1205,8 +1209,7 @@ class QLinuxManager:
                 group_uin = int(params.get('group_id', 0) or 0)
                 if action == 'set_group_todo':
                     method = 'bot.group.todo.set'
-                    rpc = {'bot_id': bot_id, 'group_uin': group_uin,
-                           'sequence': self._message_sequence(bot_id, params)}
+                    rpc = {'bot_id': bot_id, 'group_uin': group_uin, 'sequence': sequence}
                 elif action == 'complete_group_todo':
                     method, rpc = 'bot.group.todo.finish', {'bot_id': bot_id, 'group_uin': group_uin}
                 else:
@@ -1220,7 +1223,7 @@ class QLinuxManager:
             if action in {'set_msg_emoji_like', 'set_group_reaction'}:
                 result = await self._call_runner('bot.group.reaction', {
                     'bot_id': bot_id, 'group_uin': int(params.get('group_id', 0) or 0),
-                    'sequence': self._message_sequence(bot_id, params),
+                    'sequence': sequence,
                     'code': str(params.get('emoji_id') or params.get('code') or ''),
                     'enable': bool(params.get('set', params.get('enable', True))),
                 })
@@ -1244,12 +1247,6 @@ class QLinuxManager:
                 result = await self._call_runner(method, rpc_params)
                 return action_ok(result or {})
             if action == 'delete_msg':
-                scope = str(self._accounts.get(bot_id, {}).get('uin') or bot_id)
-                sequence = self._message_sequence(bot_id, params)
-                original_id = normalize_int(params.get('message_id') or params.get('messageId'))
-                cached = self._message_cache.get(original_id, scope) if original_id else self._message_cache.by_sequence(sequence, scope)
-                if sequence <= 0:
-                    return action_failed('缺少有效的消息序号', 1400)
                 recall_group = params.get('group_id') or (cached or {}).get('group_id')
                 result = await self._call_runner('msg.recall', {
                     'bot_id': bot_id, 'group_uin': recall_group, 'sequence': sequence})
@@ -1276,36 +1273,17 @@ class QLinuxManager:
     def _qlinux_admin_action(action: str, params: dict) -> tuple[str, dict]:
         return admin_action(action, params)
 
-    def _message_sequence(self, bot_id: str, params: dict) -> int:
-        """解析消息 ID 对应的原始序号。"""
-        for key in ('msg_seq', 'msgSeq', 'message_seq', 'messageSeq', 'real_seq', 'realSeq', 'sequence', 'seq'):
-            explicit = normalize_int(params.get(key))
-            if explicit:
-                return explicit
-        values = [params.get('message_id'), params.get('messageId')]
-        requested_id = 0
-        for requested in values:
-            try:
-                candidate = int(str(requested).strip())
-            except (TypeError, ValueError):
-                token = str(requested).rsplit(':', 1)[-1].strip()
-                try:
-                    candidate = int(token)
-                except (TypeError, ValueError):
-                    continue
-            if candidate:
-                requested_id = candidate
-                break
+    def _message_reference(self, bot_id: str, params: dict) -> tuple[int, dict | None]:
+        """显式序号优先。只从当前账号的缓存补充消息序号和会话。"""
         scope = str(self._accounts.get(bot_id, {}).get('uin') or bot_id)
-        cached = self._message_cache.get(requested_id, scope) or {}
-        value = next((cached.get(key) for key in (
-            'real_seq', 'realSeq', 'message_seq', 'messageSeq',
-            'msg_seq', 'msgSeq', 'sequence',
-        ) if cached.get(key) not in (None, '', 0, '0')), 0 if cached else requested_id)
-        try:
-            return int(str(value).strip() or 0)
-        except (TypeError, ValueError):
-            return 0
+        cached = self._message_cache.get(_requested_message_id(params), scope)
+        sequence = _runner_sequence(params)
+        if sequence and not cached:
+            cached = self._message_cache.by_sequence(sequence, scope)
+        return sequence or _runner_sequence(cached or {}), cached
+
+    def _message_sequence(self, bot_id: str, params: dict) -> int:
+        return self._message_reference(bot_id, params)[0]
 
     @staticmethod
     async def _ob_to_segments(message) -> list[dict]:

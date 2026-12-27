@@ -76,8 +76,12 @@ def _install_status(manager) -> dict:
     status = manager.get_install_status()
     status['install_strategy'] = 'embedded_package'
     info = status['platform_info']
-    if info['system'] == 'linux' and not info['display'] and not info['xvfb']:
-        status['runtime_warning'] = '未检测到桌面会话或 Xvfb。无头启动需要安装 xvfb 或 xorg-x11-server-Xvfb。'
+    if info['system'] == 'linux':
+        preference = status['headless']['preference']
+        if preference == 'node' and not info['node']:
+            status['runtime_warning'] = '已指定系统 Node.js，未找到 node。请安装 Node.js 22 或 24 并检查框架的 PATH。'
+        elif preference == 'electron' and not info['display'] and not info['xvfb']:
+            status['runtime_warning'] = 'Electron 兼容模式需要桌面或 Xvfb，可将 embedded_qq.linux_runtime 设为 auto 优先使用 QQ 自带的 Node.js。'
     return status
 
 

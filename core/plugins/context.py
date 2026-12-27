@@ -11,6 +11,7 @@ from types import ModuleType
 
 from core.foundation.context import BaseContext
 from core.foundation.logging import PLUGIN
+from core.plugins.identity import callback_submodule
 from core.protocols.onebot.context import api_call_source, current_self_id
 
 
@@ -27,12 +28,14 @@ class PluginContext(BaseContext):
     def plugin_dir(self) -> str:
         return self._root_dir
 
+    def is_active(self, file_name: str = '') -> bool:
+        """判断所属插件版本及子模块是否仍接收新请求。"""
+        return not self._closed and (self._manager is None or self._manager._is_plugin_active(self, file_name))
+
     def _bind_hook(self, callback):
         if self._manager is None:
             return callback
-        from core.plugins._loader import _submodule_key
-
-        file_name = _submodule_key(callback, self.name).removeprefix(f'{self.name}/')
+        file_name = callback_submodule(callback, self.name)
 
         async def invoke(*args, **kwargs):
             data = args[0] if args else kwargs.get('data', kwargs)
@@ -41,7 +44,7 @@ class PluginContext(BaseContext):
             identities = (current_self_id(), getattr(event, 'self_id', None), data.get('self_id') if isinstance(data, dict) else None, kwargs.get('self_id'))
             if not self._manager._allows_hook(self, file_name, identities):
                 return data
-            with plugin_scope(self), api_call_source(self.name, event):
+            with plugin_event_scope(self, event):
                 return await callback(*args, **kwargs)
 
         return invoke
@@ -78,6 +81,18 @@ def plugin_scope(context: PluginContext):
         yield context
     finally:
         _current_plugin.reset(token)
+
+
+@contextmanager
+def plugin_event_scope(context: PluginContext, event):
+    """回调可调整消息内容，账号标识不能随回调传给下一个插件。"""
+    self_id = getattr(event, 'self_id', None)
+    with plugin_scope(context), api_call_source(context.name, event):
+        try:
+            yield
+        finally:
+            if self_id is not None and getattr(event, 'self_id', None) != self_id:
+                event.self_id = self_id
 
 
 class PluginInfo:

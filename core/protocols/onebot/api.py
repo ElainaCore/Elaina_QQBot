@@ -2,7 +2,7 @@
 
 import asyncio
 import logging
-from typing import Any
+from typing import Any, TypedDict, Unpack
 
 from core.protocols.onebot.context import (
     ApiCallRequest,
@@ -18,12 +18,14 @@ from core.protocols.onebot.context import (
     set_api_interceptors,  # noqa: F401
     set_main_loop,  # noqa: F401
 )
+from core.protocols.onebot.contract import normalize_int
+from core.protocols.onebot.identity import explicit_message_sequence
 from core.protocols.onebot.inline_keyboard import (
     GROUP_MESSAGE_COMMAND,
     build_group_message_request,
     extract_inline_keyboard_buttons,
 )
-from core.protocols.onebot.message import normalize_action_request
+from core.protocols.onebot.message import normalize_action_request, resolve_send_message_type
 from core.protocols.onebot.protocol import action_failed, normalize_action_response
 
 logger = logging.getLogger('ElainaQQ.onebot.api')
@@ -227,12 +229,16 @@ def get_supported_actions() -> list[str]:
     return sorted(SUPPORTED_ACTIONS)
 
 
+class _RouteOptions(TypedDict, total=False):
+    self_id: str | int | None
+    _self_id: str | int | None
+
+
 class OneBotAPI:
     """OneBot v11 API (内置常见扩展动作封装)"""
 
     def __init__(self, adapter=None):
         self._adapter = adapter or get_adapter()
-        self._routed_methods = {}
 
     @staticmethod
     def supported_actions() -> list[str]:
@@ -264,67 +270,46 @@ class OneBotAPI:
         provider = getattr(self._adapter, 'bot_accounts', None)
         return list(provider()) if callable(provider) else []
 
-    def __getattribute__(self, name):
-        """让显式 API 封装统一接受 self_id/_self_id。"""
-        attr = object.__getattribute__(self, name)
-        if name == 'call_api' or name.startswith('_') or not asyncio.iscoroutinefunction(attr):
-            return attr
-        cache = object.__getattribute__(self, '_routed_methods')
-        if name in cache:
-            return cache[name]
-
-        async def routed(*args, **kwargs):
-            self_id = kwargs.pop('self_id', kwargs.pop('_self_id', None))
-            if self_id is None:
-                return await attr(*args, **kwargs)
-            with routed_self_id(str(self_id)):
-                return await attr(*args, **kwargs)
-
-        cache[name] = routed
-        return routed
-
     async def call_api(
         self,
         action: str,
         params: dict | None = None,
-        self_id: str | None = None,
+        self_id: str | int | None = None,
+        *,
+        _self_id: str | int | None = None,
     ) -> dict | None:
         """通过指定账号的 OneBot WebSocket/HTTP 连接调用任意 action。"""
         params = dict(params or {})
-        route_id = params.pop('_self_id', None)
-        if route_id is None:
-            route_id = params.pop('self_id', None)
-        if self_id is None:
-            self_id = route_id if route_id is not None else current_self_id()
+        route_id = params.pop('self_id', None)
+        legacy_id = params.pop('_self_id', None)
         if not self._adapter:
             return action_failed('OneBot 适配器未初始化', 1500)
-        # 空串与 None 同等对待：否则 self_id='' 会绕过歧义保护，退化到
-        # “唯一连接”兜底，把账号 A 的动作发到账号 B。
-        if isinstance(self_id, str) and not self_id.strip():
-            self_id = None
-        if self_id is None and self._adapter.has_ambiguous_routes():
-            return action_failed('存在多个机器人，请明确指定 self_id', 1400)
-        self_id = self._adapter.default_self_id() if self_id is None else self._adapter.resolve_self_id(self_id)
-        # 显式空串同样视为未指定，避免退化到“唯一连接”兜底而串号。
-        if not str(self_id or '').strip():
-            return action_failed('无法确定目标机器人 self_id', 1400)
-
-        action, params = normalize_action_request(action, params)
+        requested_action = str(action or '').strip()
+        try:
+            # event.call_api 显式绑定当前账号，不能被动作参数中的旧路由字段改写。
+            if self_id is not None and str(self_id).strip():
+                route_id = legacy_id = None
+            account: str = self._adapter.resolve_action_self_id(self_id, _self_id, route_id, legacy_id, fallback=current_self_id())
+            action, params = normalize_action_request(requested_action, params)
+        except ValueError as error:
+            return action_failed(str(error), 1400)
         source_plugin, source_context = current_source()
         local_actions = getattr(self._adapter, 'local_actions', {})
         request = ApiCallRequest(
             action=action,
+            action_suffix=requested_action[len(action):].lower(),
             params=params,
-            self_id=str(self_id) if self_id is not None else None,
+            self_id=account,
             source_plugin=source_plugin,
             context=dict(source_context),
-            local=(str(self_id) in local_actions if self_id is not None else bool(local_actions)),
+            local=account in local_actions,
         )
         interceptors = api_interceptors()
-        if interceptors and not interceptors_bypassed():
-            result = await self._run_api_interceptors(request, interceptors, 0)
-        else:
-            result = await self._call_transport(request)
+        with routed_self_id(account):
+            if interceptors and not interceptors_bypassed():
+                result = await self._run_api_interceptors(request, interceptors, 0)
+            else:
+                result = await self._call_transport(request)
         return normalize_action_response(result, action=action)
 
     async def _run_api_interceptors(self, request: ApiCallRequest, interceptors: tuple, index: int):
@@ -338,13 +323,27 @@ class OneBotAPI:
             return await self._call_transport(request)
 
         advanced = False
+        entry_account, entry_local = request.self_id, request.local
 
         async def call_next():
             nonlocal advanced
             if advanced:
                 raise RuntimeError('同一个 API 中间件不能重复调用 call_next()')
             advanced = True
-            return await self._run_api_interceptors(request, interceptors, index + 1)
+            # 只在进入下一层时提交改写。清空目标不能触发唯一在线账号兜底。
+            try:
+                if request.self_id is None or not str(request.self_id).strip():
+                    return action_failed('无法确定目标机器人 self_id', 1400)
+                try:
+                    target = self._adapter.resolve_action_self_id(request.self_id)
+                except ValueError as error:
+                    return action_failed(str(error), 1400)
+                request.self_id = target
+                request.local = target in getattr(self._adapter, 'local_actions', {})
+                with routed_self_id(target):
+                    return await self._run_api_interceptors(request, interceptors, index + 1)
+            finally:
+                request.self_id, request.local = entry_account, entry_local
 
         try:
             from core.plugins.context import plugin_scope
@@ -362,39 +361,43 @@ class OneBotAPI:
                 interceptor.get('_plugin', '?'),
                 request.action,
             )
-            if advanced:
-                return None
-            return await call_next()
         except Exception:
             logger.exception(
                 '插件出站 API 中间件异常: %s (%s)',
                 interceptor.get('_plugin', '?'),
                 request.action,
             )
-            if advanced:
-                return None
-            return await call_next()
+        if advanced:
+            return None
+        # 失败的中间件尚未调用下一层，丢弃未完成的账号切换。
+        request.self_id, request.local = entry_account, entry_local
+        return await call_next()
 
     async def _call_transport(self, request: ApiCallRequest) -> dict:
         """选择唯一可用传输，并统一响应与调用后处理。"""
         action = request.action
         params = request.params
         self_id = request.self_id
+        if not self_id:
+            return action_failed('无法确定目标机器人 self_id', 1400)
+        wire_action = action + request.action_suffix
         response = None
         try:
-            request.local = bool(
-                self._adapter.local_actions
-                and (self_id is None or str(self_id) in self._adapter.local_actions)
-            )
-            response = await self._adapter.call_local_action(action, params, self_id)
+            if request.local and request.action_suffix == '_rate_limited':
+                response = action_failed('当前本地渠道未实现 OneBot 限速队列', 1405)
+            else:
+                response = await self._adapter.call_local_action(action, params, self_id)
             if response is None:
                 ws = self._adapter.get_bot_ws(self_id)
                 if ws is not None:
-                    response = await self._adapter.call_ws_action(ws, action, params)
+                    response = await self._adapter.call_ws_action(ws, wire_action, params)
                 elif getattr(self._adapter, 'http_clients', None):
-                    response = await self._adapter.http_call_action(action, params, self_id)
+                    response = await self._adapter.http_call_action(wire_action, params, self_id)
                 else:
                     logger.debug('API 未调用: 机器人未连接 (%s, self_id=%s)', action, self_id or '-')
+                # 本地桥允许直接返回数据，网络回包至少要携带一个明确的状态字段。
+                if isinstance(response, dict) and not str(response.get('status') or '').strip() and response.get('retcode') is None:
+                    response = action_failed(str(response.get('message') or response.get('wording') or response.get('error') or 'OneBot 接口响应缺少状态字段'))
         except TimeoutError:
             logger.warning('API 超时: %s', action)
             response = action_failed('OneBot 接口响应超时', 1500)
@@ -423,44 +426,37 @@ class OneBotAPI:
             raise AttributeError(name)
 
         async def action_method(**params):
-            self_id = params.pop('self_id', params.pop('_self_id', None))
-            return await self.call_api(name, params, self_id=str(self_id) if self_id is not None else None)
+            return await self.call_api(name, params)
 
         return action_method
 
     async def send_group_msg(self, group_id, message, **kwargs) -> dict | None:
-        self_id = kwargs.pop('self_id', kwargs.pop('_self_id', None))
-        return await self.call_api(
-            'send_group_msg', {'group_id': int(group_id), 'message': message, **kwargs}, self_id=str(self_id) if self_id is not None else None
-        )
+        return await self.call_api('send_group_msg', {'group_id': int(group_id), 'message': message, **kwargs})
 
     async def send_private_msg(self, user_id, message, **kwargs) -> dict | None:
-        self_id = kwargs.pop('self_id', kwargs.pop('_self_id', None))
-        return await self.call_api(
-            'send_private_msg', {'user_id': int(user_id), 'message': message, **kwargs}, self_id=str(self_id) if self_id is not None else None
-        )
+        return await self.call_api('send_private_msg', {'user_id': int(user_id), 'message': message, **kwargs})
 
-    async def send_msg(self, message_type: str, target_id, message, **kwargs) -> dict | None:
-        self_id = kwargs.pop('self_id', kwargs.pop('_self_id', None))
+    async def send_msg(self, message_type: str | None = None, target_id=None, message=None, **kwargs) -> dict | None:
+        """支持标准 user_id/group_id 关键字和旧版 (message_type, target_id, message)。"""
         params = {'message_type': message_type, 'message': message, **kwargs}
-        if message_type == 'group':
-            params['group_id'] = int(target_id)
-        else:
-            params['user_id'] = int(target_id)
-        return await self.call_api(
-            'send_msg', params, self_id=str(self_id) if self_id is not None else None
-        )
+        if message is None:
+            return action_failed('send_msg 缺少 message', 1400)
+        if target_id is not None:
+            kind = resolve_send_message_type('send_msg', params)
+            key = 'group_id' if kind == 'group' else 'user_id'
+            if key in params and str(params[key]) != str(target_id):
+                return action_failed(f'target_id 与 {key} 不一致', 1400)
+            try:
+                params[key] = int(target_id)
+            except (TypeError, ValueError, OverflowError):
+                return action_failed('target_id 必须是整数', 1400)
+        return await self.call_api('send_msg', params)
 
     async def delete_msg(self, message_id, **kwargs) -> dict | None:
-        self_id = kwargs.pop('self_id', kwargs.pop('_self_id', None))
-        return await self.call_api(
-            'delete_msg',
-            {'message_id': int(message_id), **kwargs},
-            self_id=str(self_id) if self_id is not None else None,
-        )
+        return await self.call_api('delete_msg', {'message_id': int(message_id), **kwargs})
 
-    async def get_msg(self, message_id) -> dict | None:
-        return await self.call_api('get_msg', {'message_id': int(message_id)})
+    async def get_msg(self, message_id, **route: Unpack[_RouteOptions]) -> dict | None:
+        return await self.call_api('get_msg', {'message_id': int(message_id)}, **route)
 
     async def get_inline_keyboard_buttons(
         self,
@@ -469,24 +465,24 @@ class OneBotAPI:
         real_seq=None,
         bot_appid='',
         self_id=None,
+        *,
+        _self_id=None,
     ) -> list[dict[str, str]]:
         """通过原始 protobuf 读取群消息中的官方机器人键盘。"""
-        sequence = real_seq
-        detail = await self.call_api(
-            'get_msg',
-            {'message_id': message_id},
-            self_id=str(self_id) if self_id is not None else None,
-        )
+        if self._adapter is None:
+            return []
+        # 两步查询固定使用同一账号，避免等待 get_msg 时唯一在线账号发生变化。
+        try:
+            self_id = self._adapter.resolve_action_self_id(self_id, _self_id, fallback=current_self_id())
+        except ValueError:
+            return []
+        detail = await self.call_api('get_msg', {'message_id': message_id}, self_id=self_id)
         data = detail.get('data') if isinstance(detail, dict) else None
         if not isinstance(data, dict):
             data = detail if isinstance(detail, dict) else {}
+        sequence = normalize_int(real_seq) or explicit_message_sequence(data)
         embedded = data.get('_inline_keyboard')
         if isinstance(embedded, list) and embedded:
-            if not sequence or str(sequence).strip() == '0':
-                sequence = next((data.get(key) for key in (
-                    'real_seq', 'realSeq', 'message_seq', 'messageSeq',
-                    'msg_seq', 'msgSeq', 'sequence',
-                ) if data.get(key) not in (None, '', 0, '0')), None)
             result = [dict(item) for item in embedded if isinstance(item, dict)]
             if sequence:
                 for item in result:
@@ -494,11 +490,6 @@ class OneBotAPI:
                     item.setdefault('message_seq', str(sequence))
                     item.setdefault('real_seq', str(sequence))
             return result
-        if not sequence or str(sequence).strip() == '0':
-            sequence = next((data.get(key) for key in (
-                'real_seq', 'realSeq', 'message_seq', 'messageSeq',
-                'msg_seq', 'msgSeq', 'sequence',
-            ) if data.get(key) not in (None, '', 0, '0')), None)
         if not sequence:
             return []
         try:
@@ -508,7 +499,7 @@ class OneBotAPI:
         response = await self.call_api('send_packet', {
             'cmd': GROUP_MESSAGE_COMMAND,
             'data': packet,
-        }, self_id=str(self_id) if self_id is not None else None)
+        }, self_id=self_id)
         if not isinstance(response, dict):
             raise RuntimeError('send_packet 未返回 OneBot 响应')
         if response.get('status') == 'failed':
@@ -522,16 +513,11 @@ class OneBotAPI:
             item.setdefault('real_seq', str(sequence))
         return result
 
-    async def get_login_info(self) -> dict | None:
-        return await self.call_api('get_login_info')
+    async def get_login_info(self, **route: Unpack[_RouteOptions]) -> dict | None:
+        return await self.call_api('get_login_info', **route)
 
     async def get_stranger_info(self, user_id, **kwargs) -> dict | None:
-        self_id = kwargs.pop('self_id', kwargs.pop('_self_id', None))
-        return await self.call_api(
-            'get_stranger_info',
-            {'user_id': int(user_id), **kwargs},
-            self_id=str(self_id) if self_id is not None else None,
-        )
+        return await self.call_api('get_stranger_info', {'user_id': int(user_id), **kwargs})
 
     async def get_friend_list(self, no_cache=False, **kwargs) -> dict | None:
         return await self.call_api('get_friend_list', {'no_cache': no_cache, **kwargs})
@@ -551,20 +537,20 @@ class OneBotAPI:
             {'group_id': int(group_id), 'user_id': int(user_id), 'no_cache': no_cache, **kwargs},
         )
 
-    async def set_group_kick(self, group_id, user_id, reject_add=False) -> dict | None:
-        return await self.call_api('set_group_kick', {'group_id': int(group_id), 'user_id': int(user_id), 'reject_add_request': reject_add})
+    async def set_group_kick(self, group_id, user_id, reject_add=False, **route: Unpack[_RouteOptions]) -> dict | None:
+        return await self.call_api('set_group_kick', {'group_id': int(group_id), 'user_id': int(user_id), 'reject_add_request': reject_add}, **route)
 
-    async def set_group_ban(self, group_id, user_id, duration=1800) -> dict | None:
-        return await self.call_api('set_group_ban', {'group_id': int(group_id), 'user_id': int(user_id), 'duration': duration})
+    async def set_group_ban(self, group_id, user_id, duration=1800, **route: Unpack[_RouteOptions]) -> dict | None:
+        return await self.call_api('set_group_ban', {'group_id': int(group_id), 'user_id': int(user_id), 'duration': duration}, **route)
 
-    async def set_group_whole_ban(self, group_id, enable=True) -> dict | None:
-        return await self.call_api('set_group_whole_ban', {'group_id': int(group_id), 'enable': enable})
+    async def set_group_whole_ban(self, group_id, enable=True, **route: Unpack[_RouteOptions]) -> dict | None:
+        return await self.call_api('set_group_whole_ban', {'group_id': int(group_id), 'enable': enable}, **route)
 
-    async def set_friend_add_request(self, flag, approve=True) -> dict | None:
-        return await self.call_api('set_friend_add_request', {'flag': flag, 'approve': approve})
+    async def set_friend_add_request(self, flag, approve=True, **route: Unpack[_RouteOptions]) -> dict | None:
+        return await self.call_api('set_friend_add_request', {'flag': flag, 'approve': approve}, **route)
 
-    async def set_group_add_request(self, flag, sub_type, approve=True) -> dict | None:
-        return await self.call_api('set_group_add_request', {'flag': flag, 'sub_type': sub_type, 'approve': approve})
+    async def set_group_add_request(self, flag, sub_type, approve=True, **route: Unpack[_RouteOptions]) -> dict | None:
+        return await self.call_api('set_group_add_request', {'flag': flag, 'sub_type': sub_type, 'approve': approve}, **route)
 
     # ── 消息扩展 ──
     async def send_forward_msg(self, messages, **kwargs) -> dict | None:
@@ -576,8 +562,8 @@ class OneBotAPI:
     async def send_private_forward_msg(self, user_id, messages, **kwargs) -> dict | None:
         return await self.call_api('send_private_forward_msg', {'user_id': int(user_id), 'messages': messages, **kwargs})
 
-    async def get_forward_msg(self, message_id) -> dict | None:
-        return await self.call_api('get_forward_msg', {'message_id': message_id})
+    async def get_forward_msg(self, message_id, **route: Unpack[_RouteOptions]) -> dict | None:
+        return await self.call_api('get_forward_msg', {'message_id': message_id}, **route)
 
     async def get_group_msg_history(self, group_id, message_seq=0, count=20, reverse_order=False, **kwargs) -> dict | None:
         return await self.call_api(
@@ -591,132 +577,132 @@ class OneBotAPI:
             {'user_id': int(user_id), 'message_seq': message_seq, 'count': count, 'reverseOrder': reverse_order, **kwargs},
         )
 
-    async def mark_group_msg_as_read(self, group_id) -> dict | None:
-        return await self.call_api('mark_group_msg_as_read', {'group_id': int(group_id)})
+    async def mark_group_msg_as_read(self, group_id, **route: Unpack[_RouteOptions]) -> dict | None:
+        return await self.call_api('mark_group_msg_as_read', {'group_id': int(group_id)}, **route)
 
-    async def mark_private_msg_as_read(self, user_id) -> dict | None:
-        return await self.call_api('mark_private_msg_as_read', {'user_id': int(user_id)})
+    async def mark_private_msg_as_read(self, user_id, **route: Unpack[_RouteOptions]) -> dict | None:
+        return await self.call_api('mark_private_msg_as_read', {'user_id': int(user_id)}, **route)
 
-    async def set_msg_emoji_like(self, message_id, emoji_id, enable=True) -> dict | None:
-        return await self.call_api('set_msg_emoji_like', {'message_id': message_id, 'emoji_id': str(emoji_id), 'set': enable})
+    async def set_msg_emoji_like(self, message_id, emoji_id, enable=True, **route: Unpack[_RouteOptions]) -> dict | None:
+        return await self.call_api('set_msg_emoji_like', {'message_id': message_id, 'emoji_id': str(emoji_id), 'set': enable}, **route)
 
-    async def send_poke(self, user_id, group_id=None) -> dict | None:
+    async def send_poke(self, user_id, group_id=None, **route: Unpack[_RouteOptions]) -> dict | None:
         params = {'user_id': int(user_id)}
         if group_id is not None:
             params['group_id'] = int(group_id)
-        return await self.call_api('send_poke', params)
+        return await self.call_api('send_poke', params, **route)
 
     # ── 群组扩展 ──
-    async def set_group_card(self, group_id, user_id, card='') -> dict | None:
-        return await self.call_api('set_group_card', {'group_id': int(group_id), 'user_id': int(user_id), 'card': card})
+    async def set_group_card(self, group_id, user_id, card='', **route: Unpack[_RouteOptions]) -> dict | None:
+        return await self.call_api('set_group_card', {'group_id': int(group_id), 'user_id': int(user_id), 'card': card}, **route)
 
-    async def set_group_name(self, group_id, group_name) -> dict | None:
-        return await self.call_api('set_group_name', {'group_id': int(group_id), 'group_name': group_name})
+    async def set_group_name(self, group_id, group_name, **route: Unpack[_RouteOptions]) -> dict | None:
+        return await self.call_api('set_group_name', {'group_id': int(group_id), 'group_name': group_name}, **route)
 
-    async def set_group_admin(self, group_id, user_id, enable=True) -> dict | None:
-        return await self.call_api('set_group_admin', {'group_id': int(group_id), 'user_id': int(user_id), 'enable': enable})
+    async def set_group_admin(self, group_id, user_id, enable=True, **route: Unpack[_RouteOptions]) -> dict | None:
+        return await self.call_api('set_group_admin', {'group_id': int(group_id), 'user_id': int(user_id), 'enable': enable}, **route)
 
-    async def set_group_special_title(self, group_id, user_id, special_title='') -> dict | None:
-        return await self.call_api('set_group_special_title', {'group_id': int(group_id), 'user_id': int(user_id), 'special_title': special_title})
+    async def set_group_special_title(self, group_id, user_id, special_title='', **route: Unpack[_RouteOptions]) -> dict | None:
+        return await self.call_api('set_group_special_title', {'group_id': int(group_id), 'user_id': int(user_id), 'special_title': special_title}, **route)
 
-    async def set_group_leave(self, group_id, is_dismiss=False) -> dict | None:
-        return await self.call_api('set_group_leave', {'group_id': int(group_id), 'is_dismiss': is_dismiss})
+    async def set_group_leave(self, group_id, is_dismiss=False, **route: Unpack[_RouteOptions]) -> dict | None:
+        return await self.call_api('set_group_leave', {'group_id': int(group_id), 'is_dismiss': is_dismiss}, **route)
 
-    async def set_group_portrait(self, group_id, file) -> dict | None:
-        return await self.call_api('set_group_portrait', {'group_id': int(group_id), 'file': file})
+    async def set_group_portrait(self, group_id, file, **route: Unpack[_RouteOptions]) -> dict | None:
+        return await self.call_api('set_group_portrait', {'group_id': int(group_id), 'file': file}, **route)
 
-    async def set_group_sign(self, group_id) -> dict | None:
-        return await self.call_api('set_group_sign', {'group_id': int(group_id)})
+    async def set_group_sign(self, group_id, **route: Unpack[_RouteOptions]) -> dict | None:
+        return await self.call_api('set_group_sign', {'group_id': int(group_id)}, **route)
 
-    async def get_group_honor_info(self, group_id, honor_type='all') -> dict | None:
-        return await self.call_api('get_group_honor_info', {'group_id': int(group_id), 'type': honor_type})
+    async def get_group_honor_info(self, group_id, honor_type='all', **route: Unpack[_RouteOptions]) -> dict | None:
+        return await self.call_api('get_group_honor_info', {'group_id': int(group_id), 'type': honor_type}, **route)
 
-    async def get_group_at_all_remain(self, group_id) -> dict | None:
-        return await self.call_api('get_group_at_all_remain', {'group_id': int(group_id)})
+    async def get_group_at_all_remain(self, group_id, **route: Unpack[_RouteOptions]) -> dict | None:
+        return await self.call_api('get_group_at_all_remain', {'group_id': int(group_id)}, **route)
 
-    async def get_group_system_msg(self) -> dict | None:
-        return await self.call_api('get_group_system_msg')
+    async def get_group_system_msg(self, **route: Unpack[_RouteOptions]) -> dict | None:
+        return await self.call_api('get_group_system_msg', **route)
 
-    async def get_essence_msg_list(self, group_id) -> dict | None:
-        return await self.call_api('get_essence_msg_list', {'group_id': int(group_id)})
+    async def get_essence_msg_list(self, group_id, **route: Unpack[_RouteOptions]) -> dict | None:
+        return await self.call_api('get_essence_msg_list', {'group_id': int(group_id)}, **route)
 
-    async def set_essence_msg(self, message_id) -> dict | None:
-        return await self.call_api('set_essence_msg', {'message_id': int(message_id)})
+    async def set_essence_msg(self, message_id, **route: Unpack[_RouteOptions]) -> dict | None:
+        return await self.call_api('set_essence_msg', {'message_id': int(message_id)}, **route)
 
-    async def delete_essence_msg(self, message_id) -> dict | None:
-        return await self.call_api('delete_essence_msg', {'message_id': int(message_id)})
+    async def delete_essence_msg(self, message_id, **route: Unpack[_RouteOptions]) -> dict | None:
+        return await self.call_api('delete_essence_msg', {'message_id': int(message_id)}, **route)
 
     # ── 用户扩展 ──
-    async def send_like(self, user_id, times=1) -> dict | None:
-        return await self.call_api('send_like', {'user_id': int(user_id), 'times': int(times)})
+    async def send_like(self, user_id, times=1, **route: Unpack[_RouteOptions]) -> dict | None:
+        return await self.call_api('send_like', {'user_id': int(user_id), 'times': int(times)}, **route)
 
-    async def delete_friend(self, user_id) -> dict | None:
-        return await self.call_api('delete_friend', {'user_id': int(user_id)})
+    async def delete_friend(self, user_id, **route: Unpack[_RouteOptions]) -> dict | None:
+        return await self.call_api('delete_friend', {'user_id': int(user_id)}, **route)
 
-    async def set_qq_avatar(self, file) -> dict | None:
-        return await self.call_api('set_qq_avatar', {'file': file})
+    async def set_qq_avatar(self, file, **route: Unpack[_RouteOptions]) -> dict | None:
+        return await self.call_api('set_qq_avatar', {'file': file}, **route)
 
     async def set_qq_profile(self, **kwargs) -> dict | None:
         return await self.call_api('set_qq_profile', kwargs)
 
-    async def get_unidirectional_friend_list(self) -> dict | None:
-        return await self.call_api('get_unidirectional_friend_list')
+    async def get_unidirectional_friend_list(self, **route: Unpack[_RouteOptions]) -> dict | None:
+        return await self.call_api('get_unidirectional_friend_list', **route)
 
-    async def ocr_image(self, image) -> dict | None:
-        return await self.call_api('ocr_image', {'image': image})
+    async def ocr_image(self, image, **route: Unpack[_RouteOptions]) -> dict | None:
+        return await self.call_api('ocr_image', {'image': image}, **route)
 
     # ── 系统扩展 ──
-    async def get_version_info(self) -> dict | None:
-        return await self.call_api('get_version_info')
+    async def get_version_info(self, **route: Unpack[_RouteOptions]) -> dict | None:
+        return await self.call_api('get_version_info', **route)
 
-    async def get_status(self) -> dict | None:
-        return await self.call_api('get_status')
+    async def get_status(self, **route: Unpack[_RouteOptions]) -> dict | None:
+        return await self.call_api('get_status', **route)
 
-    async def can_send_image(self) -> dict | None:
-        return await self.call_api('can_send_image')
+    async def can_send_image(self, **route: Unpack[_RouteOptions]) -> dict | None:
+        return await self.call_api('can_send_image', **route)
 
-    async def can_send_record(self) -> dict | None:
-        return await self.call_api('can_send_record')
+    async def can_send_record(self, **route: Unpack[_RouteOptions]) -> dict | None:
+        return await self.call_api('can_send_record', **route)
 
-    async def get_cookies(self, domain='qun.qq.com') -> dict | None:
-        return await self.call_api('get_cookies', {'domain': domain})
+    async def get_cookies(self, domain='qun.qq.com', **route: Unpack[_RouteOptions]) -> dict | None:
+        return await self.call_api('get_cookies', {'domain': domain}, **route)
 
-    async def get_csrf_token(self) -> dict | None:
-        return await self.call_api('get_csrf_token')
+    async def get_csrf_token(self, **route: Unpack[_RouteOptions]) -> dict | None:
+        return await self.call_api('get_csrf_token', **route)
 
-    async def get_credentials(self, domain='qun.qq.com') -> dict | None:
-        return await self.call_api('get_credentials', {'domain': domain})
+    async def get_credentials(self, domain='qun.qq.com', **route: Unpack[_RouteOptions]) -> dict | None:
+        return await self.call_api('get_credentials', {'domain': domain}, **route)
 
-    async def clean_cache(self) -> dict | None:
-        return await self.call_api('clean_cache')
+    async def clean_cache(self, **route: Unpack[_RouteOptions]) -> dict | None:
+        return await self.call_api('clean_cache', **route)
 
     # ── 文件扩展 ──
-    async def upload_group_file(self, group_id, file, name, folder='') -> dict | None:
-        return await self.call_api('upload_group_file', {'group_id': int(group_id), 'file': file, 'name': name, 'folder': folder})
+    async def upload_group_file(self, group_id, file, name, folder='', **route: Unpack[_RouteOptions]) -> dict | None:
+        return await self.call_api('upload_group_file', {'group_id': int(group_id), 'file': file, 'name': name, 'folder': folder}, **route)
 
-    async def upload_private_file(self, user_id, file, name) -> dict | None:
-        return await self.call_api('upload_private_file', {'user_id': int(user_id), 'file': file, 'name': name})
+    async def upload_private_file(self, user_id, file, name, **route: Unpack[_RouteOptions]) -> dict | None:
+        return await self.call_api('upload_private_file', {'user_id': int(user_id), 'file': file, 'name': name}, **route)
 
-    async def get_group_root_files(self, group_id) -> dict | None:
-        return await self.call_api('get_group_root_files', {'group_id': int(group_id)})
+    async def get_group_root_files(self, group_id, **route: Unpack[_RouteOptions]) -> dict | None:
+        return await self.call_api('get_group_root_files', {'group_id': int(group_id)}, **route)
 
-    async def get_group_files_by_folder(self, group_id, folder_id) -> dict | None:
-        return await self.call_api('get_group_files_by_folder', {'group_id': int(group_id), 'folder_id': folder_id})
+    async def get_group_files_by_folder(self, group_id, folder_id, **route: Unpack[_RouteOptions]) -> dict | None:
+        return await self.call_api('get_group_files_by_folder', {'group_id': int(group_id), 'folder_id': folder_id}, **route)
 
-    async def get_group_file_url(self, group_id, file_id, busid=None) -> dict | None:
+    async def get_group_file_url(self, group_id, file_id, busid=None, **route: Unpack[_RouteOptions]) -> dict | None:
         params = {'group_id': int(group_id), 'file_id': file_id}
         if busid is not None:
             params['busid'] = busid
-        return await self.call_api('get_group_file_url', params)
+        return await self.call_api('get_group_file_url', params, **route)
 
-    async def delete_group_file(self, group_id, file_id, busid=None) -> dict | None:
+    async def delete_group_file(self, group_id, file_id, busid=None, **route: Unpack[_RouteOptions]) -> dict | None:
         params = {'group_id': int(group_id), 'file_id': file_id}
         if busid is not None:
             params['busid'] = busid
-        return await self.call_api('delete_group_file', params)
+        return await self.call_api('delete_group_file', params, **route)
 
-    async def create_group_file_folder(self, group_id, name) -> dict | None:
-        return await self.call_api('create_group_file_folder', {'group_id': int(group_id), 'name': name})
+    async def create_group_file_folder(self, group_id, name, **route: Unpack[_RouteOptions]) -> dict | None:
+        return await self.call_api('create_group_file_folder', {'group_id': int(group_id), 'name': name}, **route)
 
 
 def get_api() -> OneBotAPI:

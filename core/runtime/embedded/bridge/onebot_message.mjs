@@ -24,7 +24,7 @@ function normalizeSegment(segment) {
   if (type === "voice" || type === "audio") type = "record";
   const data = segment.data && typeof segment.data === "object" && !Array.isArray(segment.data)
     ? { ...segment.data }
-    : {};
+    : segment.data == null ? {} : { data: segment.data };
   return { type, data };
 }
 
@@ -36,11 +36,13 @@ export function normalizeOneBotMessage(message, autoEscape = false) {
     return segment ? [segment] : [];
   }
   const value = String(message ?? "");
-  if (asOneBotBoolean(autoEscape) || !value.includes("[CQ:")) {
+  if (asOneBotBoolean(autoEscape)) {
     return [{ type: "text", data: { text: value } }];
   }
+  if (!value.includes("[CQ:")) return [{ type: "text", data: { text: decodeCq(value) } }];
   const result = [];
-  const pattern = /\[CQ:([A-Za-z0-9_]+)((?:,[^\]]*)?)\]/g;
+  // 保持与 Python 入口一致。损坏的前缀不能越过下一个左括号。
+  const pattern = /\[CQ:([^,\[\]=\s]+)((?:,[^,\[\]=\s]+=[^,\[\]]*)*)\]/g;
   let offset = 0;
   let match;
   while ((match = pattern.exec(value)) !== null) {
@@ -112,9 +114,9 @@ export function encodeOneBotCqMessage(message) {
     if (segment?.type === "text") return escapeCqText(segment?.data?.text);
     let result = "[CQ:" + String(segment?.type || "unknown");
     for (const [name, value] of Object.entries(segment?.data || {})) {
-      if (value === undefined) continue;
+      if (value == null) continue;
       const rendered = typeof value === "object" ? JSON.stringify(value) : String(value);
-      if (rendered) result += "," + name + "=" + escapeCqAttribute(rendered);
+      result += "," + name + "=" + escapeCqAttribute(rendered);
     }
     return result + "]";
   }).join("");

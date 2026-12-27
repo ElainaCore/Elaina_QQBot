@@ -31,6 +31,8 @@ class ApiCallRequest:
     source_plugin: str = ''
     context: dict[str, Any] = field(default_factory=dict)
     local: bool = False
+    # 中间件仍按基础动作名匹配，调用模式由外部协议端执行。
+    action_suffix: str = ''
 
 
 def set_api_interceptors(interceptors) -> None:

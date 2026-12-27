@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import contextvars
 import inspect
+import sys
 from contextlib import contextmanager
 
+from core.plugins.identity import callback_submodule, submodule_from_name
 from core.services.files import read_text
 
 _registry: dict = {}  # 页面标识映射到页面信息
@@ -40,6 +42,8 @@ def register_page(
     from core.plugins.context import current_plugin
 
     context = current_plugin()
+    # 页面没有处理函数。只读取直接注册者的模块名，与回调共用相同的文件标识。
+    module = sys._getframe(1).f_globals.get('__name__', '')
     stage = _resource_stage.get()
     target = stage['pages'] if stage is not None else _registry
     target[key] = {
@@ -51,6 +55,8 @@ def register_page(
         'html_file': html_file,
         'icon': icon,
         'owner': context.name,
+        'context': context,
+        '_file': submodule_from_name(module, context.name),
     }
 
 
@@ -61,16 +67,21 @@ def unregister_page(key: str):
     target.pop(key, None)
 
 
+def _active(entry: dict) -> bool:
+    # 保留注册项，子模块重新启用时无需重新导入插件。热重载后旧上下文自动失效。
+    return entry['context'].is_active(entry['_file'])
+
+
 def get_pages() -> list:
     """获取所有已注册页面 (不含 html 内容)"""
-    hidden = {'html', 'html_file', 'owner'}
-    return [{k: v for k, v in p.items() if k not in hidden} for p in _registry.values()]
+    hidden = {'html', 'html_file', 'owner', 'context', '_file'}
+    return [{k: v for k, v in p.items() if k not in hidden} for p in _registry.values() if _active(p)]
 
 
 async def get_page_html(key: str) -> str | None:
     """获取指定页面的 HTML 内容"""
     info = _registry.get(key)
-    if not info:
+    if not info or not _active(info):
         return None
     if info.get('html'):
         return str(info['html'])
@@ -110,6 +121,7 @@ def register_route(method: str, path: str, handler=None, *, auth: bool = True, t
             'auth': bool(auth),
             'owner': owner,
             'context': context,
+            '_file': callback_submodule(fn, owner),
             'timeout': float(timeout),
         }
         return fn
@@ -128,15 +140,15 @@ def match_route(method: str, path: str):
     """精确匹配已注册路由; HEAD 回退到 GET。未命中返回 None。"""
     m = str(method).upper()
     entry = _routes.get((m, path))
-    if entry is None and m == 'HEAD':
-        entry = _routes.get(('GET', path))
-    return entry
+    if entry is not None and _active(entry):
+        return entry
+    return match_route('GET', path) if m == 'HEAD' else None
 
 
 def get_routes() -> list:
     """获取所有已注册路由 (不含 handler)"""
-    hidden = {'handler', 'context'}
-    return [{k: v for k, v in r.items() if k not in hidden} for r in _routes.values()]
+    hidden = {'handler', 'context', '_file'}
+    return [{k: v for k, v in r.items() if k not in hidden} for r in _routes.values() if _active(r)]
 
 
 def clear_routes_by_owner(owner: str) -> int:

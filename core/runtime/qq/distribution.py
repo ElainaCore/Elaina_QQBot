@@ -26,6 +26,7 @@ from core.runtime.qq.archive import run_cpio_listing as _run_cpio_listing
 from core.runtime.qq.archive import validate_archive_listing as _validate_archive_listing
 from core.runtime.qq.catalog import QQ_VERSIONS
 from core.runtime.qq.install_utils import run_command as _run_command
+from core.runtime.qq.launcher import QQLauncher, find_node, linux_runtime
 from core.services.files import replace_directory, threaded_resource, write_json
 
 log = logging.getLogger('ElainaQQ.qq_manager')
@@ -108,6 +109,7 @@ class QQManager:
             'rpm': command('rpm'),
             'rpm_extract': command('bsdtar') or (command('rpm2cpio') and command('cpio')),
             'xvfb': command('Xvfb'),
+            'node': system == 'linux' and bool(find_node()),
             'apt_get': command('apt-get'),
             'dnf': command('dnf'),
             'yum': command('yum'),
@@ -565,7 +567,6 @@ class QQManager:
     def client_version(executable: Path, system: str) -> str:
         try:
             if system == 'windows':
-                from core.runtime.qq.launcher import QQLauncher
                 return QQLauncher(executable, Path(__file__)).windows_version()
             package = executable.parent / 'resources' / 'app' / 'package.json'
             return str(json.loads(package.read_text(encoding='utf-8-sig')).get('version', ''))
@@ -733,6 +734,10 @@ class QQManager:
 
     def get_install_status(self) -> dict[str, Any]:
         host = self.platform_info()
+        preference = linux_runtime() if host['system'] == 'linux' else 'electron'
+        mode = 'builtin' if preference == 'auto' else preference
+        if host['system'] == 'linux' and preference == 'electron':
+            mode = 'display' if host.get('display') else 'xvfb'
         platform_key = self.detect_platform(host)
         version = QQ_VERSIONS.get(platform_key) if platform_key else None
         executable = self.get_qq_executable(platform_key) if version else None
@@ -751,8 +756,9 @@ class QQManager:
             'managed_install': bool(executable and self._under_root(executable, self.install_dir)),
             'available_versions': self.list_available_versions(),
             'headless': {
-                'supported': platform.system().lower() in {'windows', 'linux'},
-                'mode': 'xvfb' if platform.system().lower() == 'linux' else 'electron',
+                'supported': host['system'] in {'windows', 'linux'},
+                'preference': preference,
+                'mode': mode,
                 'uses_framework_port': True,
             },
         }

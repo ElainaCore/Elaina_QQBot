@@ -43,6 +43,7 @@ FIELD_ALIASES: dict[str, tuple[str, ...]] = {
     'operator_id': ('operatorId',),
     'group_id': ('groupId',),
     'group_name': ('groupName',),
+    'temp_source': ('tempSource',),
     'target_id': ('targetId', 'targetUin'),
     'raw_message': ('rawMessage',),
     'message_format': ('messageFormat',),
@@ -51,6 +52,8 @@ FIELD_ALIASES: dict[str, tuple[str, ...]] = {
     'request_type': ('requestType',),
     'meta_event_type': ('metaEventType',),
 }
+
+ALIAS_FIELDS = frozenset(alias for aliases in FIELD_ALIASES.values() for alias in aliases)
 
 _IDENTIFIER_FIELDS = frozenset({
     'self_id', 'message_id', 'message_seq', 'real_id', 'real_seq',
@@ -82,6 +85,9 @@ def copy_canonical_fields(data: dict[str, Any]) -> dict[str, Any]:
     """将入口别名复制为规范字段。"""
 
     normalized = dict(data)
+    # 标准 OneBot 帧通常已全部使用规范字段，无需逐一查询所有别名。
+    if ALIAS_FIELDS.isdisjoint(data):
+        return normalized
     for canonical, aliases in FIELD_ALIASES.items():
         value = first_field(normalized, canonical, *aliases)
         if not _missing_field(value, canonical):

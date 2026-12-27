@@ -4,7 +4,7 @@ import time
 from typing import TYPE_CHECKING, Any
 
 from core.protocols.onebot.contract import (
-    FIELD_ALIASES,
+    ALIAS_FIELDS,
     EventKind,
     MessageKind,
     copy_canonical_fields,
@@ -14,7 +14,7 @@ from core.protocols.onebot.contract import (
     normalize_message_kind,
     normalize_role,
 )
-from core.protocols.onebot.identity import normalize_message_identity
+from core.protocols.onebot.identity import normalize_identity_fields, normalize_message_identity
 from core.protocols.onebot.message import normalize_message, segments_to_cq
 
 if TYPE_CHECKING:
@@ -33,7 +33,13 @@ _KNOWN_FIELDS = frozenset({
     'request_type', 'comment', 'flag', 'approve', 'reason',
     'meta_event_type', 'status', 'interval',
 })
-_ALIAS_FIELDS = frozenset(alias for aliases in FIELD_ALIASES.values() for alias in aliases)
+_SENDER_ALIASES = {
+    'user_id': ('userId', 'uin'),
+    'nickname': ('nick', 'name'),
+    'card': ('member_name', 'remark'),
+    'role': ('member_role', 'sender_role', 'permission'),
+}
+_SENDER_ALIAS_FIELDS = frozenset(alias for aliases in _SENDER_ALIASES.values() for alias in aliases)
 
 
 def _number(value: Any, default: int = 0) -> int:
@@ -97,13 +103,15 @@ class MessageEvent(OneBotEvent):
     __slots__ = ('message_type', 'sub_type', 'message_id', 'message_seq', 'real_id', 'real_seq', 'user_id', 'group_id', 'group_name', 'temp_source', 'target_id', 'message', 'raw_message', 'message_format', 'message_sent_type', 'sender', 'font', '_content')
 
     def __init__(self, data: dict, *, _normalized: bool = False):
+        if not _normalized:
+            data = normalize_message_identity(data)
         super().__init__(data)
         self.message_type = str(data.get('message_type') or MessageKind.PRIVATE)
         self.sub_type = str(data.get('sub_type') or '')
-        self.message_id = _number(data.get('message_id'), 0)
-        self.message_seq = _number(data.get('message_seq', data.get('real_seq')), 0)
-        self.real_id = _number(data.get('real_id'), self.message_id)
-        self.real_seq = _number(data.get('real_seq'), self.message_seq)
+        self.message_id = data['message_id']
+        self.message_seq = data['message_seq']
+        self.real_id = data['real_id']
+        self.real_seq = data['real_seq']
         self.user_id = _number(data.get('user_id'), 0)
         self.group_id = _number(data.get('group_id'), 0) or None
         self.group_name = str(data.get('group_name') or '')
@@ -233,39 +241,43 @@ def normalize_event(data: object, default_self_id: str = '') -> dict | None:
     normalized['self_id'] = str(normalized.get('self_id') or '')
     normalized['time'] = _number(normalized.get('time'), int(time.time()))
     normalized.setdefault('event_type', event_dispatch_type(post_type, normalized.get(f'{post_type}_type')))
+    if post_type in {EventKind.MESSAGE, EventKind.MESSAGE_SENT}:
+        normalize_identity_fields(normalized)
 
     # 渠道附加字段不得覆盖已解析的账号、事件类型和消息身份。
     supplied = normalized.get('_extra')
     extra = dict(supplied) if isinstance(supplied, dict) else {}
-    extra.update({
-        key: value for key, value in normalized.items()
-        if key not in _KNOWN_FIELDS and key not in _ALIAS_FIELDS and not key.startswith('_')
-    })
-    normalized = {key: value for key, value in normalized.items() if key in _KNOWN_FIELDS}
-    normalized.update({key: value for key, value in extra.items() if key not in _KNOWN_FIELDS and key not in _ALIAS_FIELDS})
+    if extra or not _KNOWN_FIELDS.issuperset(normalized):
+        extra.update({
+            key: value for key, value in normalized.items()
+            if key not in _KNOWN_FIELDS and key not in ALIAS_FIELDS and not key.startswith('_')
+        })
+        normalized = {key: value for key, value in normalized.items() if key in _KNOWN_FIELDS}
+        normalized.update({key: value for key, value in extra.items() if key not in _KNOWN_FIELDS and key not in ALIAS_FIELDS})
     normalized['_extra'] = extra
-    # 部分旧版注入桥会把身份字段放在 sender 或兼容命名下；先恢复
-    # 会话目标，再补齐消息序号，避免消息变成一条全是 0 的“幽灵事件”。
+    # 旧版注入桥可能将会话目标放在 sender 中。
     if post_type in {EventKind.MESSAGE, EventKind.MESSAGE_SENT}:
         sender = normalized.get('sender')
         if not isinstance(sender, dict):
             sender = {}
-        extra_fields = extra
         if _is_missing_identifier(normalized.get('user_id')):
             normalized['user_id'] = _first_nonempty(
                 sender.get('user_id'), sender.get('userId'), sender.get('uin'),
                 normalized.get('from_uin'), normalized.get('fromUin'),
-                extra_fields.get('from_uin'), extra_fields.get('fromUin'),
             )
-        if normalize_message_kind(normalized.get('message_type')) == MessageKind.GROUP and _is_missing_identifier(normalized.get('group_id')):
+        message_type = normalize_message_kind(normalized.get('message_type'))
+        normalized['message_type'] = str(message_type)
+        sub_type = str(normalized.get('sub_type') or '').strip()
+        if message_type == MessageKind.PRIVATE and sub_type.lower() in {'group', 'temp', 'temporary', 'temp_group'}:
+            sub_type = 'group'
+        if (message_type == MessageKind.GROUP or sub_type == 'group') and _is_missing_identifier(normalized.get('group_id')):
+            # 临时会话的群号只表示来源。peer_id 在私聊里是对端，不能用作群号。
+            peer_keys = ('peer_uin', 'peerUin', 'peer_id', 'peerId') if message_type == MessageKind.GROUP else ()
             normalized['group_id'] = _first_nonempty(
                 sender.get('group_id'), sender.get('groupId'), sender.get('group_uin'), sender.get('groupCode'),
-                normalized.get('groupCode'), normalized.get('peer_uin'), normalized.get('peerUin'),
-                normalized.get('peer_id'), normalized.get('peerId'),
-                extra_fields.get('groupCode'), extra_fields.get('peer_uin'), extra_fields.get('peerUin'),
-                extra_fields.get('peer_id'), extra_fields.get('peerId'),
+                normalized.get('groupCode'), *(normalized.get(key) for key in peer_keys),
             )
-        normalized = normalize_message_identity(normalized, str(normalized.get('self_id') or default_self_id))
+        normalized['sub_type'] = sub_type or ('normal' if message_type == MessageKind.GROUP else 'friend')
     for identifier in ('user_id', 'group_id', 'operator_id', 'target_id'):
         if normalized.get(identifier) not in (None, ''):
             normalized[identifier] = _number(normalized[identifier], 0)
@@ -275,29 +287,18 @@ def normalize_event(data: object, default_self_id: str = '') -> dict | None:
             normalized.setdefault('message_sent_type', 'self')
         raw = normalized.get('raw_message')
         source = normalized.get('message')
-        if (source is None or source == []) and isinstance(raw, str) and raw:
+        if source in (None, '', []) and isinstance(raw, str) and raw:
             source = raw
         normalized['message'] = normalize_message(source or [])
         sender = normalized.get('sender')
         sender = dict(sender) if isinstance(sender, dict) else {}
-        sender_aliases = {
-            'user_id': ('userId', 'uin'),
-            'nickname': ('nick', 'name'),
-            'card': ('member_name', 'remark'),
-            'role': ('member_role', 'sender_role', 'permission'),
-        }
-        for canonical, aliases in sender_aliases.items():
-            if sender.get(canonical) not in (None, ''):
-                continue
-            for alias in aliases:
-                if sender.get(alias) not in (None, ''):
-                    sender[canonical] = sender[alias]
-                    break
-        for aliases in sender_aliases.values():
-            for alias in aliases:
-                if alias == 'permission':
-                    continue
-                sender.pop(alias, None)
+        if sender and not _SENDER_ALIAS_FIELDS.isdisjoint(sender):
+            for canonical, aliases in _SENDER_ALIASES.items():
+                for alias in aliases:
+                    if sender.get(canonical) in (None, '') and sender.get(alias) not in (None, ''):
+                        sender[canonical] = sender[alias]
+                    if alias != 'permission':
+                        sender.pop(alias, None)
         sender['user_id'] = _number(sender.get('user_id'), _number(normalized.get('user_id'), 0))
         sender.setdefault('nickname', '')
         sender.setdefault('card', '')
@@ -306,25 +307,8 @@ def normalize_event(data: object, default_self_id: str = '') -> dict | None:
             sender['role'] = normalized_role
             sender['permission'] = normalized_role
         normalized['sender'] = sender
-        message_type = normalize_message_kind(normalized.get('message_type'))
-        if message_type == MessageKind.PRIVATE and normalized.get('sub_type') in {'temp', 'temporary', 'temp_group'}:
-            normalized['sub_type'] = 'group'
-        normalized['message_type'] = str(message_type)
-        normalized.setdefault('sub_type', 'normal' if message_type == MessageKind.GROUP else 'friend')
         normalized.setdefault('message_format', 'array')
         normalized.setdefault('font', 14)
-        normalized['message_id'] = _number(normalized.get('message_id'), 0)
-        sequence_keys = ('real_seq', 'realSeq', 'message_seq', 'messageSeq', 'sequence', 'msg_seq', 'msgSeq')
-        has_explicit_sequence = any(key in normalized for key in sequence_keys)
-        normalized['message_seq'] = _number(
-            normalized.get('message_seq'),
-            0 if has_explicit_sequence else normalized['message_id'],
-        )
-        normalized['real_id'] = _number(normalized.get('real_id'), normalized['message_id'])
-        normalized['real_seq'] = _number(
-            normalized.get('real_seq'),
-            0 if has_explicit_sequence else normalized['message_seq'],
-        )
         normalized['user_id'] = _number(normalized.get('user_id'), 0)
         if not normalized.get('raw_message'):
             normalized['raw_message'] = segments_to_cq(normalized['message'])

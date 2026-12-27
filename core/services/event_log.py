@@ -13,6 +13,7 @@ from core.foundation.logging import SYSTEM, get_logger
 from core.protocols.onebot.contract import event_conversation
 from core.protocols.onebot.event import MessageEvent, MetaEvent, NoticeEvent, RequestEvent
 from core.protocols.onebot.event_labels import event_label
+from core.protocols.onebot.message import resolve_send_message_type
 from core.protocols.onebot.protocol import action_succeeded
 from core.services.logs import LogService
 
@@ -116,20 +117,29 @@ def _sent_markdown_payload(message: Any) -> str:
     return json.dumps({'message': display}, ensure_ascii=False)
 
 
-def is_channel_message(event: MessageEvent) -> bool:
-    """频道消息不进入普通群聊或私聊的消息记录。"""
-    raw = event.raw_data if isinstance(event.raw_data, dict) else {}
+def is_channel_payload(raw: dict) -> bool:
+    """日志与面板共用会话分类。QQNT 的 100 为群临时私聊，guildId 可携带来源群号。"""
     if str(raw.get('message_type') or '').lower() in {'guild', 'channel'}:
         return True
-    if any(raw.get(key) not in (None, '', 0, '0') for key in ('guild_id', 'guildId', 'channel_id', 'channelId')):
+    if any(raw.get(key) not in (None, '', 0, '0') for key in ('channel_id', 'channelId')):
         return True
     chat_type = raw.get('_chat_type', raw.get('chatType', raw.get('chat_type')))
-    if chat_type in (None, ''):
-        return False
-    try:
-        return int(chat_type) not in (1, 2)
-    except (TypeError, ValueError):
-        return str(chat_type).lower() in {'guild', 'channel'}
+    if chat_type not in (None, ''):
+        try:
+            kind = int(chat_type)
+            if kind == 100:
+                return False
+            if kind not in (1, 2):
+                return True
+        except (TypeError, ValueError, OverflowError):
+            if str(chat_type).lower() in {'guild', 'channel'}:
+                return True
+    return any(raw.get(key) not in (None, '', 0, '0') for key in ('guild_id', 'guildId'))
+
+
+def is_channel_message(event: MessageEvent) -> bool:
+    """频道消息不进入普通群聊或私聊的消息记录。"""
+    return is_channel_payload(event.raw_data) if isinstance(event.raw_data, dict) else False
 
 
 class EventLogRecorder:
@@ -147,17 +157,37 @@ class EventLogRecorder:
         self._recent_limit = max(1, recent_message_limit)
         self._recent_messages: OrderedDict[tuple[str, ...], None] = OrderedDict()
 
-    def _remember_message(self, bot_qq: str, scene: str, target: str, message_id: str) -> bool:
-        if not message_id or message_id == '0':
-            return True
-        key = (bot_qq, scene, target, message_id)
+    def _already_recorded(self, key: tuple[str, ...]) -> bool:
         if key in self._recent_messages:
             self._recent_messages.move_to_end(key)
+            return True
+        return False
+
+    def _queue_message(self, entry: dict, sent_key: tuple[str, ...] | None, *, sender: str, sender_name: str, sender_qq: str) -> bool:
+        # 回执与自发消息可能先后到达。未能入队时，另一条路径仍有机会补记。
+        accepted = self._storage.add_nowait('message', entry, bot_qq=entry['source'])
+        if not accepted and sent_key:
             return False
-        self._recent_messages[key] = None
-        while len(self._recent_messages) > self._recent_limit:
-            self._recent_messages.popitem(last=False)
-        return True
+        if sent_key and entry['message_id'] not in ('', '0'):
+            self._recent_messages[sent_key] = None
+            if len(self._recent_messages) > self._recent_limit:
+                self._recent_messages.popitem(last=False)
+        if self._web_callback:
+            self._push_web('message', {
+                'timestamp': entry['timestamp'],
+                'content': entry['content'],
+                'user_id': entry['user_id'],
+                'group_id': entry['group_id'],
+                'message_id': entry['message_id'],
+                'message_type': entry['message_type'],
+                'sender': sender,
+                'sender_name': sender_name,
+                'sender_qq': sender_qq,
+                'bot_qq': entry['source'],
+                'direction': 'send' if sent_key else 'receive',
+                'raw_message': entry['raw_data'],
+            })
+        return accepted
 
     def _push_web(self, log_type: str, entry: dict) -> None:
         if self._web_callback:
@@ -168,30 +198,27 @@ class EventLogRecorder:
         if action not in _SEND_ACTIONS or not action_succeeded(response):
             return False
 
-        message_type = str(params.get('message_type') or '')
-        if action == 'send_group_msg' or params.get('group_id') is not None:
-            message_type = 'group'
-        elif action == 'send_private_msg' or params.get('user_id') is not None:
-            message_type = 'private'
+        message_type = resolve_send_message_type(action, params)
         if message_type not in {'group', 'private'}:
             return False
 
         target_key = 'group_id' if message_type == 'group' else 'user_id'
         target_id = str(params.get(target_key) or '')
-        if not target_id:
+        if not target_id or target_id == '0':
             return False
 
         bot_qq = str(self_id or '')
-        content = format_message_content(params.get('message'))
-        timestamp = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
         result_data = response.get('data')
         if not isinstance(result_data, dict):
             result_data = {}
         message_id = str(result_data.get('message_id') or '')
         if message_id == '0':
             message_id = ''
-        if not self._remember_message(bot_qq, message_type, target_id, message_id):
+        sent_key = (bot_qq, message_type, target_id, message_id)
+        if self._already_recorded(sent_key):
             return True
+        content = format_message_content(params.get('message'))
+        timestamp = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
         raw_message = _sent_markdown_payload(params.get('message'))
 
         group_id = target_id if message_type == 'group' else ''
@@ -207,25 +234,7 @@ class EventLogRecorder:
             extra={'web_skip': True},
         )
 
-        self._push_web(
-            'message',
-            {
-                'timestamp': timestamp,
-                'content': content,
-                'user_id': user_id,
-                'group_id': group_id,
-                'message_id': message_id,
-                'message_type': message_type,
-                'sender': bot_qq,
-                'sender_name': '',
-                'sender_qq': bot_qq,
-                'bot_qq': bot_qq,
-                'direction': 'send',
-                'raw_message': raw_message,
-            },
-        )
-        await self._storage.add(
-            'message',
+        return self._queue_message(
             {
                 'timestamp': timestamp,
                 'content': content,
@@ -237,10 +246,11 @@ class EventLogRecorder:
                 'raw_data': raw_message,
                 'extra': 'send',
             },
-            bot_qq=bot_qq,
-            durable=False,
+            sent_key,
+            sender=bot_qq,
+            sender_name='',
+            sender_qq=bot_qq,
         )
-        return True
 
     async def log_event(self, event: Any) -> None:
         """记录已经完成规范化的 OneBot 事件。"""
@@ -257,7 +267,8 @@ class EventLogRecorder:
         is_sent = bool(getattr(event, 'is_sent', False))
         scene, target_id = event_conversation(event)
         message_id = str(event.message_id or '')
-        if is_sent and not self._remember_message(event.self_id, scene, target_id, message_id):
+        sent_key = (event.self_id, scene, target_id, message_id) if is_sent else None
+        if sent_key and self._already_recorded(sent_key):
             return
 
         msg_type = '群聊' if event.is_group else '私聊'
@@ -278,25 +289,7 @@ class EventLogRecorder:
         group_id = target_id if event.is_group else ''
         direction = 'send' if is_sent else 'receive'
 
-        self._push_web(
-            'message',
-            {
-                'timestamp': timestamp,
-                'content': content,
-                'user_id': user_id,
-                'group_id': group_id,
-                'message_id': message_id,
-                'message_type': event.message_type,
-                'sender': sender,
-                'sender_name': sender,
-                'sender_qq': str(event.user_id or bot_qq),
-                'bot_qq': bot_qq,
-                'direction': direction,
-                'raw_message': raw_json,
-            },
-        )
-        await self._storage.add(
-            'message',
+        self._queue_message(
             {
                 'timestamp': timestamp,
                 'content': content,
@@ -308,8 +301,10 @@ class EventLogRecorder:
                 'raw_data': raw_json,
                 'extra': json.dumps({'nickname': nickname, 'direction': direction}, ensure_ascii=False),
             },
-            bot_qq=bot_qq,
-            durable=False,
+            sent_key,
+            sender=sender,
+            sender_name=sender,
+            sender_qq=str(event.user_id or bot_qq),
         )
 
     async def _log_lifecycle_event(self, event: NoticeEvent | RequestEvent | MetaEvent) -> None:

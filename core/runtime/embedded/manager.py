@@ -15,6 +15,7 @@ import re
 import secrets
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -54,6 +55,7 @@ from core.runtime.embedded.packet import (
     build_unidirectional_friend_packet,
     normalize_packet_action_response,
     normalize_packet_request,
+    normalize_packet_response,
     packet_response_bytes,
     parse_ai_characters_response,
     parse_ai_voice_index,
@@ -72,10 +74,16 @@ from core.runtime.embedded.process_control import (
 )
 from core.runtime.qq.catalog import QQ_VERSIONS
 from core.runtime.qq.distribution import QQManager, get_qq_manager
-from core.runtime.qq.launcher import QQLauncher
+from core.runtime.qq.launcher import QQLauncher, linux_runtime
 from core.services.files import write_json
 
 log = logging.getLogger('ElainaQQ.embedded_qq')
+_NODE_START_TIMEOUT = 15
+_NODE_RUNTIMES = ('builtin', 'node')
+
+
+class _LaunchCleanupError(Exception):
+    """上次启动的进程可能仍在使用账号目录，禁止继续回退。"""
 
 
 class EmbeddedQQManager:
@@ -139,7 +147,7 @@ class EmbeddedQQManager:
     @property
     def single_process(self) -> bool:
         # Electron 单进程模式可减少进程数，但会破坏部分 QQNT 版本的登录或注入，因此仅按需启用。
-        return bool(cfg.get('settings', 'embedded_qq.single_process', False))
+        return cfg.get('settings', 'embedded_qq.single_process', False) is True
 
     @property
     def rss_target_mb(self) -> int:
@@ -451,7 +459,7 @@ class EmbeddedQQManager:
 
             executable = await asyncio.to_thread(shutil.which, 'Xvfb')
             if not executable:
-                raise RuntimeError('Linux 无头运行需要 Xvfb，请先安装 xorg-x11-server-Xvfb 或 xvfb')
+                raise RuntimeError('Electron 兼容模式缺少显示服务，请安装 xvfb 或 xorg-x11-server-Xvfb')
 
             def free_display() -> int | None:
                 return next(
@@ -513,7 +521,7 @@ class EmbeddedQQManager:
                 with contextlib.suppress(Exception):
                     await process.wait()
 
-    def _command(self, bot: EmbeddedBot, data_dir: Path) -> tuple[list[str], dict[str, str]]:
+    def _command(self, bot: EmbeddedBot, data_dir: Path, runtime: str) -> tuple[list[str], dict[str, str]]:
         configured = cfg.get('settings', 'embedded_qq.command', '')
         if configured:
             command = (
@@ -531,14 +539,16 @@ class EmbeddedQQManager:
             return command, {'DISPLAY': self._xvfb_display} if self._xvfb_display else {}
         qq_path = self._qq_path(bot)
         launcher = QQLauncher(qq_path, self._bridge_entry())
-        # 始终保留干净的安装源，包括 root 可写的 /opt/QQ 和系统 QQ。
-        launcher = launcher.writable_runtime(self._qq_manager.base_dir / 'runtime', force_copy=True)
+        if runtime != 'node':
+            # Electron 需要写入加载器，始终保留干净的安装源。
+            launcher = launcher.writable_runtime(self._qq_manager.base_dir / 'runtime', force_copy=True)
         command = launcher.command(
             data_dir,
             headless=self.headless,
             single_process=self.single_process,
             quick_login=bot.uin if bot.force_quick_login else '',
             linux_display=self._xvfb_display,
+            linux_runtime=runtime,
         )
         if sys.platform.startswith('linux'):
             command = self._linux_cgroup_command(bot, command)
@@ -644,6 +654,16 @@ class EmbeddedQQManager:
         if sys.platform.startswith('linux'):
             env.pop('NODE_OPTIONS', None)
             env.pop('NODE_PATH', None)
+            if not configured_command:
+                for key in (
+                    'ELECTRON_RUN_AS_NODE', 'ELAINAQQ_WORKER_TEST', 'ELAINAQQ_PROCESS_TYPE',
+                    'ELAINAQQ_WRAPPER_PATH', 'ELAINAQQ_HEADLESS_RUNTIME',
+                ):
+                    env.pop(key, None)
+            if launch_env and launch_env.get('ELAINAQQ_HEADLESS_RUNTIME') in _NODE_RUNTIMES:
+                env.pop('DISPLAY', None)
+                env.pop('WAYLAND_DISPLAY', None)
+                env.pop('QQ_VERSION', None)
             env['MALLOC_ARENA_MAX'] = '2'
             env['MALLOC_TRIM_THRESHOLD_'] = '131072'
             # 每账号独立 XDG 运行时目录，避免多实例争用同一套运行时锁。
@@ -881,15 +901,118 @@ class EmbeddedQQManager:
             if bot.enabled:
                 await self.start(bot_id)
 
-    def _prepare_launch(self, bot: EmbeddedBot, data_dir: Path) -> tuple[list[str], dict[str, str], Path, str]:
+    def _prepare_launch(self, bot: EmbeddedBot, data_dir: Path, runtime: str) -> tuple[list[str], dict[str, str], Path, str]:
         """目录准备、版本检查和命令解析均在同一工作线程完成。"""
-        command, launch_env = self._command(bot, data_dir)
+        command, launch_env = self._command(bot, data_dir, runtime)
         command_qq = self._command_qq_path(command)
         cwd = command_qq.parent if command_qq else data_dir
         if command_qq and sys.platform.startswith('linux'):
             cwd = self._bridge_entry().parent
         env = self._env(bot, data_dir, command, launch_env)
-        return command, env, cwd, launch_env.get('ELAINAQQ_HEADLESS_RUNTIME', '') or 'qq-runtime'
+        mode = launch_env.get('ELAINAQQ_HEADLESS_RUNTIME', '') or 'qq-runtime'
+        if self._xvfb_process and launch_env.get('DISPLAY') == self._xvfb_display:
+            mode = 'xvfb'
+        return command, env, cwd, mode
+
+    @staticmethod
+    async def _wait_node_ready(process: asyncio.subprocess.Process) -> None:
+        """登录服务初始化完成前由启动器独占 stdout，随后交给常规输出任务。"""
+        assert process.stdout is not None
+        detail = ''
+        try:
+            async with asyncio.timeout(_NODE_START_TIMEOUT):
+                while True:
+                    try:
+                        raw = await process.stdout.readline()
+                    except ValueError:
+                        continue  # 跳过超过 StreamReader 上限的原生日志
+                    if not raw:
+                        code = await process.wait()
+                        raise RuntimeError(f'Node 初始化时退出，退出码 {code}' + (f'（{detail}）' if detail else ''))
+                    if raw.strip() == b'ELAINAQQ_NODE_READY':
+                        return
+                    line = raw.decode('utf-8', 'replace').strip()
+                    if line and not is_qq_noise(line):
+                        log.debug('[QQ Node] %s', line)
+                        # Electron 可能先打印无关的系统库警告，优先保留桥接的失败原因。
+                        if '启动失败' in line or '加载失败' in line or (not detail and qq_output_level(line) >= logging.WARNING):
+                            detail = line[-320:]
+        except TimeoutError as exc:
+            raise RuntimeError(f'Node 初始化超时（{_NODE_START_TIMEOUT} 秒）') from exc
+
+    @staticmethod
+    async def _discard_launch(process: asyncio.subprocess.Process) -> None:
+        """回收本次启动的独立进程组，包括继承了输出管道的 Electron 子进程。"""
+        try:
+            killpg = getattr(os, 'killpg', None)
+            with contextlib.suppress(ProcessLookupError):
+                if killpg is not None:
+                    killpg(process.pid, getattr(signal, 'SIGKILL', 9))
+                elif process.returncode is None:
+                    process.kill()
+            if process.returncode is None or (process.stdout and not process.stdout.at_eof()):
+                async with asyncio.timeout(5):
+                    await process.communicate()
+        except (OSError, RuntimeError) as exc:
+            raise _LaunchCleanupError(f'未能回收 QQ 启动进程组 {process.pid}，已停止回退') from exc
+
+    async def _spawn_qq(self, bot: EmbeddedBot, data_dir: Path, runtime: str) -> asyncio.subprocess.Process:
+        command, env, cwd, mode = await finish_in_thread(self._prepare_launch, copy.copy(bot), data_dir, runtime)
+        kwargs: dict[str, Any] = {
+            'env': env,
+            'cwd': str(cwd),
+            'stdout': asyncio.subprocess.PIPE,
+            'stderr': asyncio.subprocess.STDOUT,
+            'limit': 1024 * 1024,
+        }
+        if os.name == 'nt':
+            flags = getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)
+            if self.headless:
+                flags |= getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+            kwargs['creationflags'] = flags
+        else:
+            kwargs['start_new_session'] = True
+        process = await asyncio.create_subprocess_exec(*command, **kwargs)
+        if mode in _NODE_RUNTIMES:
+            try:
+                await self._wait_node_ready(process)
+            except BaseException:
+                await self._discard_launch(process)
+                raise
+        bot.launch_mode = mode
+        return process
+
+    async def _launch_qq(self, bot: EmbeddedBot, data_dir: Path) -> asyncio.subprocess.Process:
+        if not sys.platform.startswith('linux'):
+            return await self._spawn_qq(bot, data_dir, 'electron')
+        mode = linux_runtime()
+        if mode == 'custom':
+            if await asyncio.to_thread(shutil.which, 'Xvfb'):
+                await self._ensure_xvfb()
+            return await self._spawn_qq(bot, data_dir, mode)
+        attempts = (*_NODE_RUNTIMES, 'electron') if mode == 'auto' else (mode,)
+        labels = {'builtin': 'QQ 自带 Node.js', 'node': '系统 Node.js', 'electron': 'Electron 兼容模式'}
+        errors = []
+        for index, runtime in enumerate(attempts):
+            try:
+                if runtime == 'electron':
+                    await self._ensure_xvfb()
+                return await self._spawn_qq(bot, data_dir, runtime)
+            except (OSError, RuntimeError) as exc:
+                if mode != 'auto':
+                    raise
+                # 隔离副本写入失败时，copytree 可能逐文件汇总上百条错误。
+                detail = public_text(exc)
+                if len(detail) > 480:
+                    detail = detail[:480] + '…'
+                errors.append(f'{labels[runtime]} 启动失败（{detail}）')
+                if index + 1 < len(attempts):
+                    log.warning('内置 QQ [%s] %s，尝试%s', bot.bot_id, errors[-1], labels[attempts[index + 1]])
+        raise RuntimeError('。'.join(errors))
+
+    async def _stop_unused_xvfb(self) -> None:
+        if not any(bot.launch_mode == 'xvfb' and bot.process and bot.process.returncode is None for bot in self.bots.values()):
+            await self._stop_xvfb()
 
     async def start(self, bot_id: str) -> EmbeddedBot:
         async with self._lock:
@@ -919,46 +1042,36 @@ class EmbeddedQQManager:
                 return bot
             bot.enabled = True
             bot.status, bot.error = 'logging_in', ''
+            bot.launch_mode = ''
             bot.qr_code = bot.qr_url = ''
             try:
                 data_dir = await finish_in_thread(self._data_dir, bot.bot_id)
                 await self._start_bridge(bot)
-                if sys.platform.startswith('linux'):
-                    await self._ensure_xvfb()
-                command, env, cwd, bot.launch_mode = await finish_in_thread(self._prepare_launch, copy.copy(bot), data_dir)
-                kwargs: dict[str, Any] = {
-                    'env': env,
-                    'cwd': str(cwd),
-                    'stdout': asyncio.subprocess.PIPE,
-                    'stderr': asyncio.subprocess.STDOUT,
-                    'limit': 1024 * 1024,
-                }
-                if os.name == 'nt':
-                    flags = getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)
-                    if self.headless:
-                        flags |= getattr(subprocess, 'CREATE_NO_WINDOW', 0)
-                    kwargs['creationflags'] = flags
-                else:
-                    kwargs['start_new_session'] = True
-                bot.process = await asyncio.create_subprocess_exec(*command, **kwargs)
+                process = await self._launch_qq(bot, data_dir)
+                bot.process = process
                 bot.output_task = asyncio.create_task(self._read_output(bot), name=f'qq-output-{bot.bot_id}')
                 if sys.platform.startswith('linux'):
                     bot.reclaim_task = asyncio.create_task(
-                        self._reclaim_process_memory(bot, bot.process),
+                        self._reclaim_process_memory(bot, process),
                         name=f'qq-reclaim-{bot.bot_id}',
                     )
                 await self._save_accounts()
                 log.debug(
                     '内置 QQ 已启动: %s (PID=%s, mode=%s, bridge=127.0.0.1:%s)',
                     bot.bot_id,
-                    bot.process.pid,
+                    process.pid,
                     bot.launch_mode,
                     bot.bridge_port,
                 )
+            except asyncio.CancelledError:
+                if not bot.process or bot.process.returncode is not None:
+                    await self._stop_bridge(bot.bot_id)
+                    await self._stop_unused_xvfb()
+                    bot.status = 'offline'
+                raise
             except Exception as exc:
                 await self._stop_bridge(bot.bot_id)
-                if not any(item.process and item.process.returncode is None for item in self.bots.values()):
-                    await self._stop_xvfb()
+                await self._stop_unused_xvfb()
                 bot.status, bot.error = 'error', public_text(exc)
                 await self._save_accounts()
                 log.error('内置 QQ 启动失败 [%s]: %s', bot.bot_id, public_text(exc), exc_info=True)
@@ -997,7 +1110,10 @@ class EmbeddedQQManager:
             try:
                 data_dir = await asyncio.to_thread(self._data_dir_path, bot.bot_id)
                 captured_pids = await asyncio.to_thread(self._process_tree_pids, process.pid, data_dir)
-                await self._terminate_process_tree(process, data_dir, captured_pids)
+                await self._terminate_process_tree(
+                    process, data_dir, captured_pids,
+                    parent_first=bot.launch_mode in {'builtin', 'display', 'wayland', 'xvfb'},
+                )
                 bot.process = None
                 if bot.output_task and bot.output_task is not asyncio.current_task():
                     with contextlib.suppress(asyncio.TimeoutError, asyncio.CancelledError):
@@ -1015,8 +1131,7 @@ class EmbeddedQQManager:
         if disable:
             bot.enabled = False
         await self._save_accounts()
-        if not any(item.process and item.process.returncode is None for item in self.bots.values()):
-            await self._stop_xvfb()
+        await self._stop_unused_xvfb()
         return True
 
     async def delete_bot(self, bot_id: str, cleanup_data: bool = False) -> bool:
@@ -1256,7 +1371,7 @@ class EmbeddedQQManager:
                 str(params.get('self_id') or bot_id or ''),
                 str(params.get('bill_no') or ''),
             )
-        if action in {'get_group_list', 'set_poll_groups'}:
+        if action == 'set_poll_groups':
             return await self._control_call(bot_id, {'type': action, **params})
         if action in {'nc_get_rkey', 'get_rkey', 'get_rkey_server'}:
             return await self._get_rkeys(bot_id, action)
@@ -1324,7 +1439,7 @@ class EmbeddedQQManager:
         return None
 
     async def _packet_bytes(self, bot_id: str, action: str, packet: PacketRequest) -> bytes:
-        response = normalize_action_response(await self._send_packet(bot_id, packet), action=action)
+        response = normalize_packet_response(await self._send_packet(bot_id, packet))
         if response['status'] == 'failed':
             raise ValueError(response.get('message') or response.get('wording') or f'{action} 调用失败')
         return packet_response_bytes(response.get('data'))
@@ -2060,6 +2175,9 @@ class EmbeddedQQManager:
                     log.warning('[%s] %s', bot.bot_id, bot.error)
                 await self._stop_bridge(bot.bot_id)
                 await self._save_accounts()
+                if not was_stopping and bot.launch_mode == 'xvfb':
+                    async with self._lock:
+                        await self._stop_unused_xvfb()
 
     def list_bots(self) -> list[dict[str, Any]]:
         return self._describe_bots(self._bot_snapshots())

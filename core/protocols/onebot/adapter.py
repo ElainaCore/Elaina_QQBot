@@ -4,6 +4,7 @@ import asyncio
 import hmac
 import json
 import logging
+import sys
 import uuid
 from collections.abc import Mapping
 from typing import Any
@@ -11,14 +12,31 @@ from urllib.parse import quote, urlsplit
 
 import aiohttp
 
-from core.foundation.json_utils import JSON_THREAD_THRESHOLD, loads_async
+from core.foundation.json_utils import JSON_THREAD_THRESHOLD, estimate_json_bytes, loads_async
 from core.protocols.onebot.contract import FIELD_ALIASES, Channel, first_field
 from core.protocols.onebot.event import OneBotEvent, parse_event
-from core.protocols.onebot.protocol import normalize_action_response
+from core.protocols.onebot.protocol import action_failed, normalize_action_response
 
 logger = logging.getLogger('ElainaQQ.onebot.adapter')
 
 _HTTP_RESPONSE_LIMIT = 32 * 1024 * 1024
+_BLOCKED_ACTION = action_failed('WS 上报缓冲耗尽，动作结果未确认', 1500)
+
+
+async def _encode_action_json(data: dict) -> str:
+    """大图片和合并转发在线程中编码，普通消息免去线程切换。"""
+    if estimate_json_bytes(data, limit=JSON_THREAD_THRESHOLD) > JSON_THREAD_THRESHOLD:
+        return await asyncio.to_thread(json.dumps, data, ensure_ascii=False)
+    return json.dumps(data, ensure_ascii=False)
+
+
+async def _write_ws_action(send, request: dict, response: asyncio.Future) -> None:
+    # 编码期间换线时，不能再把旧请求写给已经离线的连接。
+    if response.done():
+        return
+    payload = await _encode_action_json(request)
+    if not response.done():
+        await send(payload)
 
 
 class OneBotAdapter:
@@ -125,14 +143,48 @@ class OneBotAdapter:
         )
         return sorted(item for item in identities if item)
 
-    def select_self_id(self, preferred: str | None = None) -> str:
-        """选择统一 OneBot 动作路由；多账号时拒绝随机串线。"""
+    def resolve_action_self_id(
+        self,
+        *values: str | int | None,
+        fallback: str | None = None,
+        require_connected: bool = False,
+    ) -> str:
+        """合并同一请求的账号字段。省略时依次使用调用上下文和唯一连接。"""
+        selected = ''
+        for value in values:
+            if value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, (str, int)):
+                raise ValueError('机器人账号必须是字符串或整数')
+            requested = str(value).strip()
+            if not requested:
+                continue
+            actual = self.resolve_self_id(requested)
+            if selected and selected != actual:
+                raise ValueError('账号参数指向不同机器人')
+            selected = actual or ''
+        if not selected and fallback:
+            selected = self.resolve_self_id(fallback.strip()) or ''
+        # 插件中间件可以处理尚未建立传输的显式账号。面板写操作只接受在线账号。
+        if selected and not require_connected:
+            return selected
         ids = self.connected_self_ids()
-        requested = str(preferred or '').strip()
-        if requested:
-            resolved = str(self.resolve_self_id(requested) or requested)
-            return resolved if resolved in ids else ''
-        return ids[0] if len(ids) == 1 else ''
+        if selected:
+            if selected not in ids:
+                raise ValueError('指定的机器人未连接')
+            return selected
+        if not ids:
+            raise ValueError('无可用机器人连接')
+        if self._route_count(ids) > 1:
+            raise ValueError('存在多个机器人，请明确指定 self_id')
+        return ids[0]
+
+    def select_self_id(self, preferred: str | None = None) -> str:
+        """选择已连接的账号，无法唯一确定时返回空串。"""
+        try:
+            return self.resolve_action_self_id(preferred, require_connected=True)
+        except ValueError:
+            return ''
 
     def bot_accounts(self) -> list[dict[str, Any]]:
         """返回渠道无关的在线机器人目录，供 Web 和插件面板使用。"""
@@ -212,14 +264,15 @@ class OneBotAdapter:
 
     def default_self_id(self) -> str | None:
         """仅在所有出站连接属于同一账号时返回默认机器人。"""
-        identities = self.connected_self_ids()
-        return identities[0] if len(identities) == 1 else None
+        return self.select_self_id() or None
 
     def has_ambiguous_routes(self) -> bool:
         """判断未指定账号时是否存在无法安全选择的出站连接。"""
-        identities = set(self.connected_self_ids())
-        anonymous_http = sum(1 for client in self.http_clients.values() if not client.get('self_id'))
-        return len(identities) + anonymous_http > 1
+        return self._route_count(self.connected_self_ids()) > 1
+
+    def _route_count(self, identities: list[str]) -> int:
+        """未绑定账号的 HTTP 客户端各自占用一个候选位置。"""
+        return len(identities) + sum(1 for client in self.http_clients.values() if not client.get('self_id'))
 
     @staticmethod
     def _normalize_endpoint_path(path: Any) -> str:
@@ -406,14 +459,31 @@ class OneBotAdapter:
     async def call_ws_action(self, ws, action: str, params: dict, *, timeout: float = 30, echo: str | None = None) -> dict:
         """写入与等待回包共用超时，断连、写入失败或取消均释放对应请求。"""
         echo = echo or str(uuid.uuid4())
-        payload = json.dumps({'action': action, 'params': params, 'echo': echo}, ensure_ascii=False)
+        request = {'action': action, 'params': params, 'echo': echo}
         send = getattr(ws, 'send_str', None) or ws.send_text
         future: asyncio.Future[dict] = asyncio.get_running_loop().create_future()
         self.register_api_response(echo, future, ws)
         try:
             async with asyncio.timeout(timeout):
-                await send(payload)
-                return await future
+                # 断线会取消回包 Future，也要唤醒正在等写缓冲区的调用。
+                # 写入任务结束即释放序列化后的大字符串，无需持有到收到回包。
+                writer = asyncio.create_task(_write_ws_action(send, request, future))
+
+                def cancel_write(done):
+                    if done.cancelled() or done.result() is _BLOCKED_ACTION:
+                        writer.cancel()
+
+                future.add_done_callback(cancel_write)
+                try:
+                    await writer
+                except asyncio.CancelledError:
+                    task = asyncio.current_task()
+                    if task is None or task.cancelling() or not future.done() or future.cancelled() or future.result() is not _BLOCKED_ACTION:
+                        raise
+                finally:
+                    future.remove_done_callback(cancel_write)
+                result = await future
+                return result.copy() if result is _BLOCKED_ACTION else result
         finally:
             # 换线后同一个 echo 可能已由新请求接管。
             if self.api_responses.get(echo) is future:
@@ -472,6 +542,18 @@ class OneBotAdapter:
             self.discard_api_response(echo)
         return len(echoes)
 
+    def has_pending_actions(self, ws) -> bool:
+        return ws is not None and any(owner is ws for owner in self._api_response_owners.values())
+
+    def fail_blocked_actions(self, ws) -> int:
+        """只结束无法继续读回包的这一条连接上的等待，不重发结果未知的动作。"""
+        if ws is None:
+            return 0
+        echoes = [echo for echo, owner in self._api_response_owners.items() if owner is ws]
+        for echo in echoes:
+            self.resolve_api_response(echo, _BLOCKED_ACTION, ws)
+        return len(echoes)
+
     def get_bot_ws(self, self_id: str | None = None):
         """获取 bot WebSocket 连接"""
         self_id = self.resolve_self_id(self_id)
@@ -505,7 +587,8 @@ class OneBotAdapter:
                 limit=64,
                 limit_per_host=32,
                 ttl_dns_cache=300,
-                enable_cleanup_closed=True,
+                # Python 3.12.8 / 3.13.1 起 asyncio 已自行回收关闭的 SSL 传输。
+                enable_cleanup_closed=sys.version_info < (3, 12, 8) or sys.version_info[:3] == (3, 13, 0),
             )
             timeout = aiohttp.ClientTimeout(total=30, connect=10, sock_read=25)
             self._http_session = aiohttp.ClientSession(
@@ -570,18 +653,22 @@ class OneBotAdapter:
         if client is None:
             return None
         url = f'{client["url"]}/{quote(normalized_action, safe="._-")}'
-        headers = {}
+        headers = {'Content-Type': 'application/json'}
         if client.get('token'):
             headers['Authorization'] = 'Bearer ' + client['token']
         try:
             session = await self._get_http_session()
-            async with session.post(url, json=params or {}, headers=headers) as response:
-                data = await self._read_http_json(response)
-                if response.status >= 400:
+            async with asyncio.timeout(30), session.post(url, data=await _encode_action_json(params or {}), headers=headers) as response:
+                try:
+                    data = await self._read_http_json(response)
+                except (ValueError, RecursionError):
+                    if response.status == 200:
+                        raise
+                    data = {}
+                if response.status != 200:
                     message = data.get('message') or data.get('wording') or f'HTTP {response.status}'
                     logger.warning('OneBot HTTP 接口返回错误: %s - %s', normalized_action, message)
-                    data.setdefault('status', 'failed')
-                    data.setdefault('retcode', response.status)
+                    return action_failed(message, data.get('retcode') or response.status)
                 return data
         except (aiohttp.ClientError, TimeoutError, ValueError, RecursionError) as error:
             logger.warning('OneBot HTTP 接口调用失败: %s - %s', normalized_action, error)

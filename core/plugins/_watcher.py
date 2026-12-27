@@ -48,6 +48,8 @@ class _WatcherMixin:
 
     async def _watch_once(self):
         snapshot = tuple(p for p in self._plugins.values() if p.enabled)
+        if self._closing or not snapshot:
+            return
         for plugin, current in await asyncio.to_thread(self._detect_changed_plugins, snapshot):
             if self._closing:
                 return
@@ -71,7 +73,7 @@ class _WatcherMixin:
                 log.warning('插件文件监视失败: %s', error)
 
     def start_watcher(self):
-        if self._watcher_task and not self._watcher_task.done():
+        if self._closing or (self._watcher_task and not self._watcher_task.done()):
             return
         self._watcher_running = True
         self._watcher_task = asyncio.create_task(

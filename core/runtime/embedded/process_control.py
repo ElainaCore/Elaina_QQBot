@@ -64,6 +64,8 @@ async def terminate_process_tree(
     process: asyncio.subprocess.Process,
     data_dir: Path,
     captured_pids: set[int],
+    *,
+    parent_first: bool = False,
 ) -> None:
     """按平台终止进程组，并补充清理尚未退出的关联进程。"""
     if os.name == 'nt':
@@ -78,8 +80,12 @@ async def terminate_process_tree(
             await asyncio.wait_for(process.wait(), 10)
     else:
         kill_process_group = cast(Any, os).killpg
-        with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-            kill_process_group(process.pid, signal.SIGTERM)
+        with contextlib.suppress(OSError):
+            if parent_first:
+                # 让 Electron 先关闭自己的子进程。一起终止 zygote 会触发 GPU 重启甚至崩溃。
+                process.terminate()
+            else:
+                kill_process_group(process.pid, signal.SIGTERM)
         with contextlib.suppress(asyncio.TimeoutError):
             await asyncio.wait_for(process.wait(), 5)
         if process.returncode is None:

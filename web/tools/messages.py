@@ -13,9 +13,12 @@ from aiohttp import web
 from aiohttp.multipart import BodyPartReader
 
 from core.foundation.json_utils import loads_async
-from core.services.event_log import markdown_preview
+from core.protocols.onebot.contract import normalize_int
+from core.protocols.onebot.identity import explicit_message_sequence
+from core.services.event_log import is_channel_payload, markdown_preview
 from core.services.files import read_json, write_json
 from web.protocol import api_response, json_body
+from web.protocol import error as api_error
 from web.tools import _common
 
 _base_dir = ''
@@ -337,19 +340,7 @@ async def _fetch_directory(api, chat_type: str, bot_qq: str) -> dict[str, dict]:
 
 
 def _is_channel_payload(value: Any) -> bool:
-    payload = _as_dict(value)
-    chat_type = payload.get('_chat_type', payload.get('chatType', payload.get('chat_type')))
-    if chat_type not in (None, ''):
-        try:
-            if int(chat_type) not in (1, 2):
-                return True
-        except (TypeError, ValueError):
-            if str(chat_type).lower() in {'guild', 'channel'}:
-                return True
-    message_type = str(payload.get('message_type') or '').lower()
-    if message_type in {'guild', 'channel'}:
-        return True
-    return any(payload.get(key) not in (None, '', 0, '0') for key in ('channel_id', 'channelId', 'guild_id', 'guildId'))
+    return is_channel_payload(_as_dict(value))
 
 
 async def _db_chat_stats(chat_type: str, bot_qq: str) -> dict[str, dict]:
@@ -481,7 +472,7 @@ async def _fetch_chats(chat_type, bot_qq=''):
         chats.sort(key=lambda item: (item['last_time'], item['nickname']), reverse=True)
         return chats
 
-    wanted_type = 2 if chat_type == 'group' else 1
+    wanted_types = (2,) if chat_type == 'group' else (1, 100)
     for contact in _onebot_data(recent_response, []) or []:
         if not isinstance(contact, dict) or _is_channel_payload(contact):
             continue
@@ -489,7 +480,7 @@ async def _fetch_chats(chat_type, bot_qq=''):
             contact_type = int(contact.get('chatType') or 0)
         except (TypeError, ValueError):
             continue
-        if contact_type != wanted_type:
+        if contact_type not in wanted_types:
             continue
         chat_id = str(contact.get('peerUin') or '')
         if not chat_id or not chat_id.isdigit():
@@ -533,6 +524,9 @@ async def _fetch_chats(chat_type, bot_qq=''):
         previous = chats_by_id.get(chat_id)
         if previous is None:
             chats_by_id[chat_id] = candidate
+        elif previous['source'] == 'qq_native' and previous['last_time'] >= last_time:
+            # 好友会话和群临时会话可能是同一人，按消息时间保留最新预览。
+            continue
         else:
             # 最近会话提供预览，完整目录提供稳定名称与数据库统计。
             previous.update({key: value for key, value in candidate.items() if value not in ('', None)})
@@ -591,8 +585,9 @@ async def handle_get_chats(request: web.Request):
 
 
 def _event_cursor(event: dict) -> str:
-    # Elaina 的 message_seq 是 OneBot 消息 ID；历史分页必须使用 QQ 原生 real_seq。
-    return str(event.get('real_seq') or event.get('message_seq') or event.get('real_id') or '')
+    # 分页和引用共用正的协议序号，缺失时仍可单独使用有符号的消息 ID 引用。
+    sequence = explicit_message_sequence(event)
+    return str(sequence) if sequence > 0 else ''
 
 
 def _event_epoch(event: dict) -> float:
@@ -631,7 +626,7 @@ async def _sync_history(events: list, chat_type: str, chat_id: str, bot_qq: str)
 
     def prepare_entries():
         valid = [event for event in events if isinstance(event, dict)]
-        valid.sort(key=lambda event: (_event_epoch(event), _event_cursor(event)))
+        valid.sort(key=lambda event: (_event_epoch(event), explicit_message_sequence(event)))
         return [_history_db_entry(event, chat_type, chat_id, bot_qq) for event in valid]
 
     entries = await asyncio.to_thread(prepare_entries)
@@ -673,8 +668,8 @@ async def _history_cursor_seq(
             event = await loads_async(row.get('raw_data') or '{}')
         except (TypeError, ValueError):
             continue
-        if isinstance(event, dict) and _event_cursor(event):
-            return _event_cursor(event)
+        if isinstance(event, dict) and (sequence := _event_cursor(event)):
+            return sequence
     return ''
 
 
@@ -842,6 +837,16 @@ async def handle_get_chat_history(request: web.Request):
 # ──────────── 发送 / 撤回 ────────────
 
 
+def _write_account(fields: dict[str, Any]) -> str:
+    """写操作需要确定的在线账号，不能沿用列表页的默认展示账号。"""
+    adapter = _common.adapter()
+    if adapter is None:
+        raise ValueError('无可用机器人连接')
+    return adapter.resolve_action_self_id(
+        fields.get('bot_qq'), fields.get('self_id'), fields.get('_self_id'), require_connected=True,
+    )
+
+
 def _outbound_segments(
     content: str,
     msg_type: str,
@@ -853,7 +858,7 @@ def _outbound_segments(
     segments: list[dict[str, Any]] = []
     if reply_message_id:
         reply_data = {'id': reply_message_id}
-        if reply_message_seq:
+        if normalize_int(reply_message_seq) > 0:
             reply_data['seq'] = reply_message_seq
         segments.append({'type': 'reply', 'data': reply_data})
     if content:
@@ -903,7 +908,6 @@ async def handle_send_message(request: web.Request):
 
         chat_type = fields.get('chat_type', '')
         chat_id = str(fields.get('chat_id', ''))
-        bot_qq = str(fields.get('bot_qq') or fields.get('self_id') or _primary_id())
         msg_type = fields.get('msg_type', 'text')
         content = (fields.get('content', '') or '').strip()
         reply_message_id = str(fields.get('reply_message_id') or '').strip()
@@ -917,8 +921,10 @@ async def handle_send_message(request: web.Request):
             return web.json_response({'success': False, 'message': '引用消息 ID 无效'}, status=400)
         if reply_message_seq and not re.fullmatch(r'\d+', reply_message_seq):
             return web.json_response({'success': False, 'message': '引用消息序号无效'}, status=400)
-        if not _common.connected_ids():
-            return web.json_response({'success': False, 'message': '无可用机器人连接'}, status=400)
+        try:
+            bot_qq = _write_account(fields)
+        except ValueError as error:
+            return api_error(str(error))
 
         args = (content, msg_type, image_data, reply_message_id, reply_message_seq)
         segments = await asyncio.to_thread(_outbound_segments, *args) if image_data else _outbound_segments(*args)
@@ -947,9 +953,12 @@ async def handle_recall_message(request: web.Request):
     except Exception:
         body = {}
     message_id = body.get('message_id', '')
-    bot_qq = str(body.get('bot_qq') or body.get('self_id') or _primary_id())
     if not message_id:
         return web.json_response({'success': False, 'message': '参数缺失'}, status=400)
+    try:
+        bot_qq = _write_account(body)
+    except ValueError as invalid_account:
+        return api_error(str(invalid_account))
     try:
         resp = await _api().delete_msg(message_id, self_id=bot_qq)
     except Exception as e:
@@ -962,12 +971,12 @@ async def handle_recall_message(request: web.Request):
     return web.json_response({'success': False, 'message': str(error)})
 
 
-async def _mark_recalled(message_id, bot_qq='', chat_type='', chat_id=''):
+async def _mark_recalled(message_id, bot_qq, chat_type='', chat_id=''):
     svc = _common.log_service()
     if not svc:
         return
     await svc.mark_recalled(
-        _common.resolve_bot_qq(bot_qq or _primary_id()), str(message_id),
+        bot_qq, str(message_id),
         group_id=chat_id if chat_type == 'group' else '',
         user_id=chat_id if chat_type in ('user', 'private') else '',
     )

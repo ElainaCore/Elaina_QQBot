@@ -33,7 +33,7 @@ def _validate_config(name: str, data: dict) -> None:
         return
     if name != 'settings':
         return
-    for section in ('server', 'web', 'owner', 'embedded_qq', 'qlinux', 'logging'):
+    for section in ('server', 'web', 'owner', 'embedded_qq', 'qlinux', 'logging', 'events'):
         if section in data and data[section] is not None and not isinstance(data[section], dict):
             raise ValueError(f'{section} 必须是对象')
     for section, field in (('owner', 'ids'), ('embedded_qq', 'accounts')):
@@ -46,6 +46,23 @@ def _validate_config(name: str, data: dict) -> None:
             value = int(value)
         if value is not None and (type(value) is not int or not 1 <= value <= 65535):
             raise ValueError(f'{section}.{field} 必须是 1-65535 之间的整数')
+    runtime = (data.get('embedded_qq') or {}).get('linux_runtime', 'auto')
+    if runtime not in ('auto', 'builtin', 'node', 'electron'):
+        raise ValueError('embedded_qq.linux_runtime 仅支持 auto、builtin、node 或 electron')
+    for section, field in (
+        ('events', 'max_concurrency'), ('events', 'max_pending'), ('events', 'max_pending_per_session'),
+        ('events', 'max_pending_bytes'), ('logging', 'max_queue_bytes'),
+        ('events', 'ws_max_buffered'), ('events', 'ws_buffer_bytes'),
+        ('events', 'ws_spool_bytes'), ('events', 'ws_reply_reserve_bytes'),
+    ):
+        value = (data.get(section) or {}).get(field, 1)
+        if isinstance(value, str) and value.strip().isdecimal():
+            value = int(value)
+        if field == 'max_pending_per_session' and type(value) is int and value == 0:
+            continue
+        if type(value) is not int or value < 1:
+            expected = '非负整数' if field == 'max_pending_per_session' else '正整数'
+            raise ValueError(f'{section}.{field} 必须为{expected}')
     logging_config = data.get('logging') or {}
     if 'dir' in logging_config and not isinstance(logging_config['dir'], str):
         raise ValueError('logging.dir 必须是字符串')

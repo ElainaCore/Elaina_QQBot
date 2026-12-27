@@ -6,9 +6,11 @@ import datetime
 import heapq
 import os
 import sqlite3
+import sys
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
+from collections.abc import Iterator
 from itertools import islice
 from pathlib import Path
 from weakref import WeakValueDictionary
@@ -17,6 +19,10 @@ from core.foundation.logging import SYSTEM, get_logger
 from core.foundation.tasks import finish_in_thread
 
 log = get_logger(SYSTEM, '日志存储')
+_ENQUEUE_BATCH = 512
+_MAX_IDLE_CONNECTIONS = 64
+# 64 个空闲分库的页缓存目标合计 48 MiB，不含 SQLite 连接本身和正在执行的查询。
+_PAGE_CACHE_KIB = 768
 
 
 class LogService:
@@ -32,24 +38,33 @@ class LogService:
         retention_days: int = 30,
         max_queue_entries: int = 100_000,
         max_batch_size: int = 500,
+        max_queue_bytes: int = 128 * 1024 * 1024,
     ):
         self._base_dir = base_dir
         self._wal_mode = wal_mode
         self._insert_interval = max(0.05, float(insert_interval))
         self._retention_days = int(retention_days)
         self._max_queue_entries = max(1, int(max_queue_entries))
+        self._max_queue_bytes = max(1, int(max_queue_bytes))
         self._max_batch_size = max(1, int(max_batch_size))
         self._queued_entries = 0
+        self._queued_bytes = 0
         self._dropped_entries = 0
         self._last_drop_warning = 0.0
-        self._queues: dict[tuple[str, str], deque] = {}  # 日志类型和账号映射到待写队列
-        self._connections: dict[tuple[str, str], sqlite3.Connection] = {}  # 日志类型和账号映射到数据库连接
+        self._queues: dict[tuple[str, str], deque[tuple[dict, int]]] = {}
+        # 只有归还后的空闲连接参与 LRU，正在读写或初始化的分库单独跟踪。
+        self._connections: OrderedDict[tuple[str, str], sqlite3.Connection] = OrderedDict()
+        self._in_use: set[tuple[str, str]] = set()
+        self._closed = False
         self._queue_lock = threading.Lock()
-        self._connection_lock = threading.RLock()
+        self._connection_lock = threading.Condition()
         # 正在获取锁的线程或协程也持有强引用，避免清理时为同一分库创建两把锁。
         self._database_locks: WeakValueDictionary[tuple[str, str], threading.RLock] = WeakValueDictionary()
         self._flush_locks: WeakValueDictionary[tuple[str, str], asyncio.Lock] = WeakValueDictionary()
         self._running = False
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._flush_ready = asyncio.Event()
+        self._wake_scheduled = False
         self._flush_task: asyncio.Task[None] | None = None
         self._cleanup_task: asyncio.Task[None] | None = None
         LogService._instance = self
@@ -58,13 +73,22 @@ class LogService:
         if self._running:
             return
         await asyncio.to_thread(os.makedirs, self._base_dir, exist_ok=True)
+        with self._connection_lock:
+            self._closed = False
         self._running = True
-        self._flush_task = asyncio.create_task(self._flush_loop())
+        with self._queue_lock:
+            self._loop = asyncio.get_running_loop()
+            self._flush_ready = asyncio.Event()
+            self._wake_scheduled = False
+            self._wake_if_needed()
+        self._flush_task = asyncio.create_task(self._flush_loop(), name='log-flush')
         self._cleanup_task = asyncio.create_task(self._cleanup_loop(), name='log-retention-cleanup')
         log.info(f'日志服务启动: {self._base_dir}')
 
     async def shutdown(self):
         self._running = False
+        with self._queue_lock:
+            self._loop = None
         tasks = [task for task in (self._flush_task, self._cleanup_task) if task]
         for task in tasks:
             task.cancel()
@@ -79,11 +103,12 @@ class LogService:
 
     def _close_connections(self):
         with self._connection_lock:
-            connections = tuple(self._connections.items())
+            self._closed = True
+            self._connection_lock.wait_for(lambda: not self._in_use)
+            connections = tuple(self._connections.values())
             self._connections.clear()
-        for key, connection in connections:
-            with self._database_lock(key):
-                connection.close()
+        for connection in connections:
+            connection.close()
 
     @staticmethod
     def _key(log_type: str, bot_qq: str) -> tuple[str, str]:
@@ -113,6 +138,8 @@ class LogService:
                 'queued': self._queued_entries,
                 'dropped': self._dropped_entries,
                 'limit': self._max_queue_entries,
+                'queued_bytes': self._queued_bytes,
+                'limit_bytes': self._max_queue_bytes,
             }
 
     def update_config(
@@ -122,39 +149,72 @@ class LogService:
         retention_days: int | None = None,
         max_queue_entries: int | None = None,
         max_batch_size: int | None = None,
+        max_queue_bytes: int | None = None,
     ) -> None:
         """热更新不需要重建 SQLite 连接的日志参数。"""
         if insert_interval is not None:
             self._insert_interval = max(0.05, float(insert_interval))
         if retention_days is not None:
             self._retention_days = int(retention_days)
-        if max_queue_entries is not None:
-            self._max_queue_entries = max(1, int(max_queue_entries))
-        if max_batch_size is not None:
-            self._max_batch_size = max(1, int(max_batch_size))
+        with self._queue_lock:
+            if max_queue_entries is not None:
+                self._max_queue_entries = max(1, int(max_queue_entries))
+            if max_queue_bytes is not None:
+                self._max_queue_bytes = max(1, int(max_queue_bytes))
+            if max_batch_size is not None:
+                self._max_batch_size = max(1, int(max_batch_size))
+            self._wake_if_needed()
 
-    def _get_conn(self, log_type: str, bot_qq: str = '') -> sqlite3.Connection:
-        key = self._key(log_type, bot_qq)
-        # 建表和补索引可能耗时较长，期间只持有当前分库的锁。
+    @contextlib.contextmanager
+    def _connection(self, key: tuple[str, str]) -> Iterator[sqlite3.Connection]:
+        """分库锁覆盖打开、执行和归还。全局条件锁只保护缓存和停机状态。"""
         with self._database_lock(key):
             with self._connection_lock:
-                if key in self._connections:
-                    return self._connections[key]
-            db_path = self._database_path(key)
-            os.makedirs(os.path.dirname(db_path), exist_ok=True)
-            conn = sqlite3.connect(db_path, check_same_thread=False, timeout=30)
+                if self._closed:
+                    raise RuntimeError('日志服务已关闭')
+                self._in_use.add(key)
+                conn = self._connections.pop(key, None)
             try:
-                self._initialize_connection(conn, log_type)
-            except BaseException:
-                conn.close()
-                raise
-            with self._connection_lock:
-                self._connections[key] = conn
-            return conn
+                if conn is None:
+                    conn = self._open_connection(key)
+                yield conn
+            finally:
+                try:
+                    if conn is not None:
+                        self._return_connection(key, conn)
+                finally:
+                    with self._connection_lock:
+                        self._in_use.remove(key)
+                        if self._closed and not self._in_use:
+                            self._connection_lock.notify_all()
+
+    def _open_connection(self, key: tuple[str, str]) -> sqlite3.Connection:
+        db_path = self._database_path(key)
+        os.makedirs(os.path.dirname(db_path), exist_ok=True)
+        conn = sqlite3.connect(db_path, check_same_thread=False, timeout=30)
+        try:
+            self._initialize_connection(conn, key[0])
+        except BaseException:
+            conn.close()
+            raise
+        return conn
+
+    def _return_connection(self, key: tuple[str, str], conn: sqlite3.Connection) -> None:
+        with self._connection_lock:
+            self._connections[key] = conn
+            if len(self._connections) <= _MAX_IDLE_CONNECTIONS:
+                return
+            stale_key, stale = self._connections.popitem(last=False)
+        # close 可能执行 WAL 检查点，不能阻塞其他分库借还连接，也不能让已提交的批次重试。
+        try:
+            stale.close()
+        except sqlite3.Error as error:
+            log.warning('关闭空闲日志分库失败 %s: %s', stale_key, error)
 
     def _initialize_connection(self, conn: sqlite3.Connection, log_type: str) -> None:
         with conn:
             conn.row_factory = sqlite3.Row
+            conn.execute(f'PRAGMA cache_size=-{_PAGE_CACHE_KIB}')
             if self._wal_mode:
                 conn.execute('PRAGMA journal_mode=WAL')
                 conn.execute('PRAGMA synchronous=NORMAL')
@@ -209,7 +269,12 @@ class LogService:
         if bot_qq:
             account = str(bot_qq)
             base = os.path.realpath(self._base_dir)
-            candidate = os.path.realpath(os.path.join(base, account, f'{log_type}.db'))
+            path = os.path.join(base, account, f'{log_type}.db')
+            candidate = os.path.realpath(path)
+            # Windows 并发首次建立账号目录时，realpath 可能短暂返回带扩展路径前缀
+            # 的盘符。重新解析原路径，仍按相同的目录边界检查最终结果。
+            if os.name == 'nt' and os.path.splitdrive(candidate)[0] != os.path.splitdrive(base)[0]:
+                candidate = os.path.realpath(path)
             # bot_qq 只允许是账号分库的单层目录名；拒绝 ../、绝对路径以及任意
             # 路径分隔符 (/ 与 \，Windows 下 os.sep 只是其中之一)。
             has_separator = any(sep in account for sep in ('/', '\\')) or account.strip(os.sep) != account
@@ -224,27 +289,52 @@ class LogService:
             return
         self._last_drop_warning = now
         log.warning(
-            '日志队列已满，开始丢弃新日志 [%s]（queued=%d, dropped=%d）',
+            '日志队列已满，开始丢弃新日志 [%s]（queued=%d, bytes=%d, dropped=%d）',
             log_type,
             self._queued_entries,
+            self._queued_bytes,
             self._dropped_entries,
+            extra={'web_skip': True},
         )
+
+    def _wake_if_needed(self) -> None:
+        """持有队列锁时调用。日志可来自工作线程，每次刷新最多唤醒一次。"""
+        if self._loop is None or self._wake_scheduled:
+            return
+        if self._queued_entries >= min(self._max_batch_size, self._max_queue_entries) or self._queued_bytes * 2 >= self._max_queue_bytes:
+            self._loop.call_soon_threadsafe(self._flush_ready.set)
+            self._wake_scheduled = True
 
     def add_nowait(self, log_type: str, entry: dict, bot_qq: str = '') -> bool:
         """同步入队，仅追加到内存队列，不执行磁盘读写。"""
+        return self._enqueue(log_type, (entry,), bot_qq)
+
+    def _enqueue(self, log_type: str, entries: list[dict] | tuple[dict], bot_qq: str, *, remaining: int = 0) -> bool:
         key = self._key(log_type, bot_qq)
+        accepted = 0
         with self._queue_lock:
-            if self._queued_entries >= self._max_queue_entries:
-                self._dropped_entries += 1
-                accepted = False
-            else:
-                queue = self._queues.setdefault(key, deque())
-                queue.append(entry)
+            queue = self._queues.get(key)
+            for entry in entries:
+                if self._queued_entries >= self._max_queue_entries:
+                    break
+                # SQLite 行只含标量字段。固定快照，避免入队后改写导致字节预算失准。
+                row = dict(entry)
+                size = sys.getsizeof(row) + sum(map(sys.getsizeof, row.values()))
+                if self._queued_bytes + size > self._max_queue_bytes:
+                    break
+                if queue is None:
+                    self._queues[key] = queue = deque()
+                queue.append((row, size))
                 self._queued_entries += 1
-                accepted = True
-        if not accepted:
+                self._queued_bytes += size
+                accepted += 1
+            if accepted != len(entries):
+                self._dropped_entries += len(entries) - accepted + remaining
+            self._wake_if_needed()
+        if accepted != len(entries):
             self._warn_queue_drop(log_type)
-        return accepted
+            return False
+        return True
 
     async def add(self, log_type: str, entry: dict, bot_qq: str = '', durable: bool = False):
         """添加日志条目；关键事件可要求在返回前确认 SQLite 已提交。"""
@@ -269,19 +359,13 @@ class LogService:
                     entries[offset : offset + batch_size],
                 )
             return True
-        if entries:
-            key = self._key(log_type, bot_qq)
-            with self._queue_lock:
-                available = self._max_queue_entries - self._queued_entries
-                accepted = max(0, min(len(entries), available))
-                if accepted:
-                    self._queues.setdefault(key, deque()).extend(entries[:accepted])
-                    self._queued_entries += accepted
-                if accepted < len(entries):
-                    self._dropped_entries += len(entries) - accepted
-            if accepted < len(entries):
-                self._warn_queue_drop(log_type)
-            return accepted == len(entries)
+        # 大批次快照和字节估算分段处理，避免持续占用主循环或阻塞其他日志线程。
+        for offset in range(0, len(entries), _ENQUEUE_BATCH):
+            if offset:
+                await asyncio.sleep(0)
+            batch = entries[offset : offset + _ENQUEUE_BATCH]
+            if not self._enqueue(log_type, batch, bot_qq, remaining=len(entries) - offset - len(batch)):
+                return False
         return True
 
     async def mark_recalled(self, bot_qq: str, message_id: str, *, group_id='', user_id='') -> int:
@@ -306,7 +390,7 @@ class LogService:
     def _execute_sync(self, log_type: str, sql: str, params=None, bot_qq: str = '') -> int:
         try:
             key = self._key(log_type, bot_qq)
-            with self._database_lock(key), self._get_conn(*key) as conn:
+            with self._connection(key) as conn, conn:
                 cursor = conn.execute(sql, params or [])
                 return cursor.rowcount
         except Exception as e:
@@ -385,7 +469,7 @@ class LogService:
                     if not queue:
                         return
                     batch_size = min(len(queue), remaining, self._max_batch_size)
-                    entries = list(islice(queue, batch_size))
+                    entries = [row for row, _ in islice(queue, batch_size)]
                 # 线程可能在调用者取消后仍然提交。提交成功再出队，失败保留原顺序。
                 await finish_in_thread(self._commit_batch, key, entries)
                 remaining -= len(entries)
@@ -395,7 +479,7 @@ class LogService:
         with self._queue_lock:
             queue = self._queues[key]
             for _ in entries:
-                queue.popleft()
+                self._queued_bytes -= queue.popleft()[1]
             self._queued_entries -= len(entries)
             if not queue:
                 del self._queues[key]
@@ -403,21 +487,31 @@ class LogService:
     def _query_sync(self, log_type: str, sql: str, params=None, bot_qq: str = '') -> list:
         try:
             key = self._key(log_type, bot_qq)
-            with self._database_lock(key):
-                conn = self._get_conn(log_type, bot_qq)
+            with self._connection(key) as conn:
                 cursor = conn.execute(sql, params or [])
-                rows = cursor.fetchall()
-                return [dict(r) for r in rows]
+                return [dict(row) for row in cursor]
         except Exception as e:
             log.warning(f'查询日志失败 [{log_type}]: {e}')
             return []
 
     async def _flush_loop(self):
+        retry = False
         while self._running:
-            await asyncio.sleep(self._insert_interval)
+            if retry:
+                # 磁盘故障期间继续接收日志时，也不能因队列已满而连续重试。
+                await asyncio.sleep(self._insert_interval)
+            else:
+                with contextlib.suppress(TimeoutError):
+                    async with asyncio.timeout(self._insert_interval):
+                        await self._flush_ready.wait()
+            with self._queue_lock:
+                self._wake_scheduled = False
+                self._flush_ready.clear()
             try:
                 await self._flush_all()
+                retry = False
             except Exception as error:
+                retry = True
                 log.warning(f'定时写入日志失败，将在下次重试: {error}')
 
     async def _cleanup_loop(self):
@@ -436,8 +530,7 @@ class LogService:
 
     def _write_entries(self, log_type: str, bot_qq: str, entries: list):
         key = self._key(log_type, bot_qq)
-        with self._database_lock(key):
-            conn = self._get_conn(log_type, bot_qq)
+        with self._connection(key) as conn:
             statement = (
                 'INSERT OR IGNORE INTO log ' if log_type == 'message' else 'INSERT INTO log '
             ) + """(timestamp, content, source, level, user_id, group_id, message_id, message_type, raw_data, extra)
@@ -478,10 +571,10 @@ class LogService:
     def _cleanup_sync(self):
         cutoff = (datetime.datetime.now() - datetime.timedelta(days=self._retention_days)).strftime('%Y-%m-%d %H:%M:%S')
         with self._connection_lock:
-            connections = tuple(self._connections.items())
-        active_paths = {os.path.realpath(self._database_path(key)) for key, _ in connections}
-        for key, conn in connections:
-            with self._database_lock(key):
+            keys = list(dict.fromkeys((*self._connections, *self._in_use)))
+        active_paths = {os.path.realpath(self._database_path(key)) for key in keys}
+        for key in keys:
+            with self._connection(key) as conn:
                 self._cleanup_connection(conn, cutoff, self._database_path(key))
 
         # 未在本次进程中打开的历史账号分库也必须遵守保留期限。

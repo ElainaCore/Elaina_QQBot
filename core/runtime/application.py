@@ -6,7 +6,9 @@ import copy
 import gc
 import os
 import signal
+from collections.abc import Callable
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import psutil
 
@@ -34,6 +36,9 @@ from core.services.config_watcher import ConfigWatcherService
 from core.services.event_log import EventLogRecorder
 from core.services.logs import LogService
 from core.transport.http import HttpServer
+
+if TYPE_CHECKING:
+    from core.runtime.qlinux.manager import QLinuxManager
 
 log = get_logger(SYSTEM, '启动器')
 
@@ -68,37 +73,37 @@ def _tune_gc() -> None:
 class Application:
     """ElainaQQ 应用入口。"""
 
-    def __init__(self):
+    def __init__(self, *, adapter: OneBotAdapter | None = None, event_dispatcher: EventDispatcher | None = None):
+        """可传入自有适配器和调度器嵌入现有事件循环，资源由应用统一关闭。"""
         self._base_dir = str(Path(__file__).resolve().parents[2])
         self._hook_manager = HookManager()
-        self._module_manager = None
-        self._plugin_manager = None
-        self._log_service = None
-        self._http_server = None
-        self._config_watcher = None
-        self._adapter = None
-        self._connection_manager = None
-        self._stop_event = None
-        self._loop = None
+        self._module_manager: ModuleManager | None = None
+        self._plugin_manager: PluginManager | None = None
+        self._log_service: LogService | None = None
+        self._http_server: HttpServer | None = None
+        self._config_watcher: ConfigWatcherService | None = None
+        self._adapter = adapter if adapter is not None else OneBotAdapter(self.log_sent_message)
+        self._connection_manager: ConnectionManager | None = None
+        self._stop_event: asyncio.Event | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
         self._restart_requested = False
-        self._web_log_cb = None
-        self._embedded_qq = None
-        self._embedded_qq_start_task = None
-        self._qlinux_manager = None
-        self._qlinux_start_task = None
+        self._web_log_cb: Callable[[str, dict], None] | None = None
+        self._embedded_qq: EmbeddedQQManager | None = None
+        self._embedded_qq_start_task: asyncio.Task[None] | None = None
+        self._qlinux_manager: QLinuxManager | None = None
+        self._qlinux_start_task: asyncio.Task[None] | None = None
         self._process_injector = NativeQQInjector(self._base_dir)
         self._hook_bridges: dict[int, HookBridge] = {}
         self._hook_bot_ids: dict[HookBridge, str] = {}
         self._hook_lifecycle_lock = asyncio.Lock()
         self._process_injector.register_before_unload(self._before_bridge_unload)
-        self._event_dispatcher = None
-        self._event_pipeline = None
-        self._event_log_recorder = None
-        self._event_api = None
+        self._event_pipeline = EventPipeline(self._adapter, event_dispatcher) if event_dispatcher is not None else None
+        self._event_log_recorder: EventLogRecorder | None = None
+        self._event_api = OneBotAPI(self._adapter)
         self._startup_task: asyncio.Task[None] | None = None
         self._shutdown_task: asyncio.Task[None] | None = None
-        self._signal_handlers = {}
-        self._static_settings = {}
+        self._signal_handlers: dict[signal.Signals, tuple[Any, bool]] = {}
+        self._static_settings: dict[str, object] = {}
 
     @property
     def adapter(self):
@@ -218,8 +223,6 @@ class Application:
         """连接成功后把该 QQ 注册为本地动作账号。"""
         uin = str(bridge.status.uin or '').strip()
         adapter = self._adapter
-        if adapter is None:
-            return
         previous = self._hook_bot_ids.get(bridge)
         if previous and (previous != uin or not bridge.status.logged_in):
             adapter.unregister_local_bot(previous, owner=bridge)
@@ -253,9 +256,8 @@ class Application:
 
     async def _unregister_hook_local_bot(self, bridge: HookBridge) -> None:
         uin = self._hook_bot_ids.pop(bridge, None)
-        adapter = self._adapter
-        if adapter is not None and uin:
-            adapter.unregister_local_bot(uin, owner=bridge)
+        if uin:
+            self._adapter.unregister_local_bot(uin, owner=bridge)
 
     def hook_bridge(self, pid: int) -> HookBridge | None:
         return self._hook_bridges.get(pid)
@@ -327,9 +329,7 @@ class Application:
         await finish_in_thread(setup_logger, framework_name=fw_name)
         log.info(f'{"=" * 5} {fw_name} 启动中 {"=" * 5}')
         # 2) OneBot 适配器 (每条连接自带 token/secret, 无需全局配置)
-        self._adapter = OneBotAdapter(self.log_sent_message)
         set_adapter(self._adapter)
-        self._event_api = OneBotAPI(self._adapter)
         set_main_loop(asyncio.get_running_loop())
 
         # 先创建内置 QQ 管理器，使插件加载钩子可以直接注册原生能力回调。
@@ -372,6 +372,7 @@ class Application:
             insert_interval=log_cfg.get('insert_interval', 2) if isinstance(log_cfg, dict) else 2,
             retention_days=log_cfg.get('retention_days', 30) if isinstance(log_cfg, dict) else 30,
             max_queue_entries=log_cfg.get('max_queue_entries', 100_000) if isinstance(log_cfg, dict) else 100_000,
+            max_queue_bytes=log_cfg.get('max_queue_bytes', 128 * 1024 * 1024) if isinstance(log_cfg, dict) else 128 * 1024 * 1024,
             max_batch_size=log_cfg.get('max_batch_size', 500) if isinstance(log_cfg, dict) else 500,
         )
         await self._log_service.start()
@@ -379,8 +380,9 @@ class Application:
             self._log_service,
             lambda log_type, entry: self.push_web_log(log_type, entry),
         )
-        self._event_dispatcher = EventDispatcher(self._process_event)
-        self._event_pipeline = EventPipeline(self._adapter, self._event_dispatcher)
+        if self._event_pipeline is None:
+            self._event_pipeline = EventPipeline(self._adapter, EventDispatcher(self._process_event))
+        self._event_pipeline.apply_config(cfg.get('settings', 'events') or {})
 
         # 7) Web 面板由应用编排层装配，HTTP 传输层只维护网络生命周期。
         await self._mount_web_panel()
@@ -508,8 +510,6 @@ class Application:
         # 先拒收新事件，保留现有出站连接，确保已接收的事件可以完成回复。
         if self._event_pipeline:
             await self._shutdown_step('统一事件管线', self._event_pipeline.shutdown(), timeout=15)
-        elif self._event_dispatcher:
-            await self._shutdown_step('事件调度器', self._event_dispatcher.shutdown(), timeout=15)
         if self._http_server:
             await self._shutdown_step('HTTP 服务', self._http_server.stop(), timeout=5)
         if self._config_watcher:
@@ -534,8 +534,7 @@ class Application:
                 with contextlib.suppress(Exception):
                     await self.detach_hook_bridge(pid)
             await self._shutdown_step('QQ 连接组件', self._process_injector.close(), timeout=15)
-        if self._adapter:
-            await self._shutdown_step('OneBot 网络会话', self._adapter.close(), timeout=5)
+        await self._shutdown_step('OneBot 网络会话', self._adapter.close(), timeout=5)
         if self._log_service:
             await self._shutdown_step('日志服务', self._log_service.shutdown(), timeout=10)
 
@@ -566,8 +565,7 @@ class Application:
     async def _process_event(self, event: OneBotEvent) -> None:
         """同一条事件的前置管道、插件链和后置广播共享入口账号。"""
         self_id = event.self_id
-        api = self._event_api or OneBotAPI(self._adapter)
-        event._api = api
+        event._api = self._event_api
         hooks = self._hook_manager
         with routed_self_id(self_id):
             try:
@@ -579,7 +577,7 @@ class Application:
                 if not isinstance(prepared, OneBotEvent) or prepared.self_id != self_id:
                     raise ValueError('before_event 必须返回同一账号的 OneBot 事件或 None')
                 event = prepared
-                event._api = api
+                event._api = self._event_api
                 if self._embedded_qq and event.post_type == 'notice' and event.notice_type == 'red_packet':
                     self._embedded_qq.remember_red_packet_event(event)
                 if self._event_log_recorder:
@@ -600,19 +598,17 @@ class Application:
         payload: dict,
         default_self_id: str = '',
         source: str = Channel.ONEBOT,
+        *,
+        websocket: bool = False,
     ) -> bool:
         """所有四种渠道共用的唯一 OneBot 事件入口。"""
-        if not self._adapter:
-            return False
-        if self._event_pipeline is None and self._event_dispatcher is not None:
-            # 兼容测试/嵌入式调用方手动装配旧版 dispatcher 的场景。
-            self._event_pipeline = EventPipeline(self._adapter, self._event_dispatcher)
-        if self._event_pipeline is None:
+        if self.closing or self._event_pipeline is None:
             return False
         return await self._event_pipeline.ingest(
             payload,
             default_self_id,
             source=str(source or Channel.ONEBOT),
+            websocket=websocket,
         )
 
     async def log_sent_message(
@@ -673,6 +669,8 @@ class Application:
         if self._plugin_manager:
             owner_ids = cfg.get('settings', 'owner.ids', []) or []
             self._plugin_manager.set_owner_ids([str(uid).strip() for uid in owner_ids if str(uid).strip()])
+        if self._event_pipeline is not None:
+            self._event_pipeline.apply_config(cfg.get('settings', 'events') or {})
         if self._log_service:
             log_cfg = cfg.get('settings', 'logging') or {}
             if isinstance(log_cfg, dict):
@@ -680,6 +678,7 @@ class Application:
                     insert_interval=log_cfg.get('insert_interval', 2),
                     retention_days=log_cfg.get('retention_days', 30),
                     max_queue_entries=log_cfg.get('max_queue_entries', 100_000),
+                    max_queue_bytes=log_cfg.get('max_queue_bytes', 128 * 1024 * 1024),
                     max_batch_size=log_cfg.get('max_batch_size', 500),
                 )
         if self._qlinux_manager:

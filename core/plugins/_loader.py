@@ -12,17 +12,17 @@ from typing import TYPE_CHECKING
 
 from core.foundation.logging import PLUGIN, get_logger, report_error_async
 from core.foundation.python_source import clear_bytecode_cache, valid_extension_path
-from core.foundation.tasks import finish_in_thread
+from core.foundation.tasks import finish_before_cancel, finish_in_thread
 from core.plugins.context import PluginContext, PluginInfo, plugin_scope
 from core.plugins.decorators import (
     PluginRegistrations,
     registration_scope,
 )
+from core.plugins.identity import ENTRY_FILE, callback_submodule
 from core.protocols.onebot.api import api_call_source
 from core.services.files import DirectoryUpdate
 
 log = get_logger(PLUGIN, '管理器')
-_ENTRY_FILE = 'main.py'
 
 
 async def _run_hooks(
@@ -34,19 +34,22 @@ async def _run_hooks(
     continue_on_error: bool = False,
     timeout: float = 30,
 ) -> None:
+    caller = asyncio.current_task()
+    cancelling = caller.cancelling() if caller is not None else 0
     for func in funcs:
         try:
             with plugin_scope(context), api_call_source(plugin_name):
-                if timeout <= 0:
-                    await func()
-                else:
-                    async with asyncio.timeout(timeout):
+                async with asyncio.timeout(timeout if timeout > 0 else None):
+                    if continue_on_error:
+                        # 各卸载钩子单独运行，自取消只影响当前钩子。
+                        await asyncio.create_task(func(), name=f'plugin-cleanup:{plugin_name}')
+                    else:
                         await func()
+                if caller is not None and caller.cancelling() > cancelling:
+                    raise asyncio.CancelledError
         except (Exception, asyncio.CancelledError) as error:
-            if isinstance(error, asyncio.CancelledError):
-                task = asyncio.current_task()
-                if task is None or task.cancelling():
-                    raise
+            if isinstance(error, asyncio.CancelledError) and (caller is None or caller.cancelling() > cancelling):
+                raise
             if continue_on_error:
                 await report_error_async(
                     PLUGIN,
@@ -58,15 +61,6 @@ async def _run_hooks(
             raise RuntimeError(
                 f'插件 [{plugin_name}] 的 {phase} 钩子 [{func.__qualname__}] 执行失败: {error}'
             ) from error
-
-
-def _submodule_key(func, plugin_name: str) -> str:
-    module_name = str(getattr(func, '__module__', '') or '')
-    prefix = f'plugins.{plugin_name}.'
-    if not module_name.startswith(prefix):
-        return ''
-    relative = module_name[len(prefix) :].replace('.', '/')
-    return f'{plugin_name}/{relative}'
 
 
 def _read_plugin_meta(module) -> dict[str, str]:
@@ -85,7 +79,7 @@ def _discover_plugins(plugins_dir: str) -> list[str]:
         name
         for name in os.listdir(plugins_dir)
         if valid_extension_path(plugins_dir, name)
-        and os.path.isfile(os.path.join(plugins_dir, name, _ENTRY_FILE))
+        and os.path.isfile(os.path.join(plugins_dir, name, ENTRY_FILE))
     )
 
 
@@ -98,6 +92,8 @@ class _LoaderMixin:
     _config_lock: asyncio.Lock
     _closing: bool
     _preparing: asyncio.Task[None] | None
+    _retiring: asyncio.Task[None] | None
+    _shutdown_hook_timeout = 3.0
     _plugins: dict[str, PluginInfo]
     _plugin_bots: dict[str, list[str]]
     _disabled_plugins: set[str]
@@ -105,6 +101,7 @@ class _LoaderMixin:
     if TYPE_CHECKING:
         # 由 PluginManager 与机器人绑定混入类提供。
         def _load_plugin_bots(self) -> dict[str, list[str]]: ...
+        def _set_bot_bindings(self, mapping: dict[str, list[str]]) -> None: ...
         def _load_disabled_plugins(self) -> set[str]: ...
         def _rebuild_handler_list(self) -> None: ...
         def is_disabled(self, name: str) -> bool: ...
@@ -117,10 +114,11 @@ class _LoaderMixin:
         async with self._config_lock:
             if not self._configuration_loaded:
                 # 工作线程只读取快照，被取消时不会在后台覆盖较新的配置。
-                self._plugin_bots, self._disabled_plugins = await asyncio.gather(
+                bindings, self._disabled_plugins = await asyncio.gather(
                     asyncio.to_thread(self._load_plugin_bots),
                     asyncio.to_thread(self._load_disabled_plugins),
                 )
+                self._set_bot_bindings(bindings)
                 self._configuration_loaded = True
         names = await asyncio.to_thread(_discover_plugins, self._dir)
         self._discovered_plugins = set(names)
@@ -156,22 +154,30 @@ class _LoaderMixin:
             update = DirectoryUpdate(staged, os.path.join(self._dir, name))
             plugin = self._plugins.get(name)
             running = plugin is not None and plugin.enabled
+            previous = None
             try:
                 await finish_in_thread(update.install)
                 if self._closing:
                     raise RuntimeError('框架正在关闭')
                 if running:
-                    await self._load_locked(name)
+                    previous = await self._load_locked(name)
             except (Exception, asyncio.CancelledError):
                 await finish_in_thread(update.rollback)
                 raise
             self._discovered_plugins.add(name)
-            await finish_in_thread(update.commit)
+            # 新版已经发布。清理旧资源时即使请求取消，也不能再回滚磁盘版本。
+            try:
+                await finish_in_thread(update.commit)
+            finally:
+                if previous is not None:
+                    await self._run_unload_hooks(previous)
             return running
 
     async def load(self, name: str, *, expected: PluginInfo | None = None) -> None:
         async with self._lock:
-            await self._load_locked(name, expected)
+            previous = await self._load_locked(name, expected)
+            if previous is not None:
+                await self._run_unload_hooks(previous)
 
     def _check_load_allowed(self, name: str) -> None:
         if self._closing:
@@ -203,13 +209,14 @@ class _LoaderMixin:
         finally:
             self._preparing = None
 
-    async def _load_locked(self, name, expected=None):
+    async def _load_locked(self, name, expected=None) -> PluginInfo | None:
+        """准备并发布新版本，成功后由调用方在回滚范围外清理旧版。"""
         if not await asyncio.to_thread(valid_extension_path, self._dir, name):
             raise ValueError('插件路径无效')
         plugin_dir = os.path.join(self._dir, name)
-        entry_path = os.path.join(plugin_dir, _ENTRY_FILE)
+        entry_path = os.path.join(plugin_dir, ENTRY_FILE)
         if expected is not None and self._plugins.get(name) is not expected:
-            return
+            return None
         mtimes = expected.mtimes if expected is not None else await asyncio.to_thread(self._scan_plugin_mtimes, plugin_dir)
         if entry_path not in mtimes:
             raise FileNotFoundError(f'插件入口不存在: {entry_path}')
@@ -225,8 +232,6 @@ class _LoaderMixin:
         old_resources = snapshot_resources_by_owner(name)
         plugin_context = PluginContext(name, plugin_dir, self)
         await plugin_context.prepare()
-        if old_plugin is not None:
-            await finish_in_thread(clear_bytecode_cache, plugin_dir)
         old_modules = self._pop_modules(name)
         started = time.perf_counter()
         registrations = PluginRegistrations()
@@ -261,7 +266,7 @@ class _LoaderMixin:
                         item['timeout'] = float(item['timeout'])
                     if 'cooldown' in item:
                         item['cooldown'] = float(item['cooldown'] or 0)
-                    item['_file'] = _submodule_key(item['func'], name).removeprefix(f'{name}/')
+                    item['_file'] = callback_submodule(item['func'], name)
             plugin = _finalize_plugin(
                 name,
                 plugin_dir,
@@ -280,27 +285,14 @@ class _LoaderMixin:
             if old_plugin is not None:
                 plugin.enabled = old_plugin.enabled
 
-            # 新版本的导入和启动均成功后再切换，未发布的钩子不会参与分发。
-            new_modules = self._pop_modules(name)
-            if old_plugin is not None:
-                self._restore_modules(name, old_modules)
-                with resource_registration_scope():
-                    await _run_hooks(
-                        old_plugin.on_unload_funcs,
-                        name,
-                        old_plugin.ctx,
-                        phase='on_unload',
-                        continue_on_error=True,
-                    )
-                self._drop_modules(name)
-            self._restore_modules(name, new_modules)
+            # 启动成功后同步切换所有入口，避免旧版在异步释放资源时继续收到请求。
             restore_resources_by_owner(name, new_resources)
             self._plugins[name] = plugin
             self._discovered_plugins.add(name)
             self._rebuild_handler_list()
+            plugin_context._publish_hooks()
             if old_plugin is not None:
                 old_plugin.ctx._close_hooks()
-            plugin_context._publish_hooks()
             log.info(
                 '插件 [%s] 已加载（%d 个处理器，%d 个拦截器，%.2f 秒）',
                 name,
@@ -308,6 +300,7 @@ class _LoaderMixin:
                 len(plugin.interceptors),
                 plugin.load_time,
             )
+            return old_plugin
         except (Exception, asyncio.CancelledError) as error:
             plugin_context._close_hooks()
             try:
@@ -318,7 +311,7 @@ class _LoaderMixin:
                         plugin_context,
                         phase='rollback',
                         continue_on_error=True,
-                        timeout=3 if self._closing else 30,
+                        timeout=self._shutdown_hook_timeout if self._closing else 30,
                     )
             finally:
                 self._drop_modules(name)
@@ -349,23 +342,39 @@ class _LoaderMixin:
             return True
 
     async def _unload_plugin(self, plugin: PluginInfo) -> None:
-        from core.plugins.web_pages import clear_resources_by_owner, resource_registration_scope
+        from core.plugins.web_pages import clear_resources_by_owner
 
         name = plugin.name
         plugin.ctx._close_hooks()
         clear_resources_by_owner(name)
         try:
-            with resource_registration_scope():
-                await _run_hooks(
-                    plugin.on_unload_funcs,
-                    name,
-                    plugin.ctx,
-                    phase='on_unload',
-                    continue_on_error=True,
-                    timeout=3 if self._closing else 30,
-                )
+            await self._run_unload_hooks(plugin)
         finally:
             self._drop_modules(name)
+
+    async def _run_unload_hooks(self, plugin: PluginInfo) -> None:
+        from core.plugins.web_pages import resource_registration_scope
+
+        if not plugin.on_unload_funcs:
+            return
+        with resource_registration_scope():
+            cleanup = _run_hooks(
+                plugin.on_unload_funcs,
+                plugin.name,
+                plugin.ctx,
+                phase='on_unload',
+                continue_on_error=True,
+                timeout=self._shutdown_hook_timeout if self._closing else 30,
+            )
+            if self._closing:
+                await cleanup
+                return
+            # 正常卸载与重载共用管理锁，同一时刻只会有一个等待清理的旧版本。
+            self._retiring = asyncio.create_task(cleanup, name=f'plugin-unload:{plugin.name}')
+            try:
+                await finish_before_cancel(self._retiring)
+            finally:
+                self._retiring = None
 
     @staticmethod
     def _drop_modules(name: str) -> None:
@@ -395,6 +404,8 @@ class _LoaderMixin:
 
     @staticmethod
     def _import_plugin(name: str, plugin_dir: str, entry_path: str):
+        # 卸载后再启用、首次导入失败后再试也可能遇到同秒同长度的旧字节码。
+        clear_bytecode_cache(plugin_dir)
         package_root = os.path.dirname(plugin_dir)
         package = sys.modules.get('plugins')
         if package is None:
@@ -413,6 +424,7 @@ class _LoaderMixin:
         module = importlib.util.module_from_spec(spec)
         sys.modules[module_name] = module
         spec.loader.exec_module(module)
+        setattr(package, name, module)
         return module
 
 

@@ -15,6 +15,7 @@ from core.foundation.archives import is_within
 from core.foundation.atomic import atomic_write_text
 from core.foundation.python_source import read_dict_assignment, valid_extension_path
 from core.foundation.tasks import finish_in_thread
+from core.plugins.identity import ENTRY_FILE, plugin_key, plugin_switch_key
 from core.services.files import run_sync
 from web.protocol import api_response, json_body
 from web.tools import _common
@@ -35,7 +36,6 @@ from web.tools._plugin_mgr.uninstall import handle_uninstall as handle_uninstall
 
 log = logging.getLogger('ElainaQQ.web.plugin_mgr')
 
-ENTRY_CANDIDATES = ('main.py',)
 _CONFIG_EXTS = ('.yaml', '.yml', '.json')
 validate_config_path = _context.validate_config_path
 
@@ -55,13 +55,8 @@ def set_context(app_instance, base_dir: str):
 
 
 def find_entry(plugin_dir):
-    for e in ENTRY_CANDIDATES:
-        p = os.path.join(plugin_dir, e)
-        if os.path.isfile(p):
-            return p
-    base = os.path.basename(plugin_dir)
-    p = os.path.join(plugin_dir, f'{base}.py')
-    return p if os.path.isfile(p) else None
+    entry = os.path.join(plugin_dir, ENTRY_FILE)
+    return entry if os.path.isfile(entry) else None
 
 
 def list_config_files(data_dir, *, names=None):
@@ -192,8 +187,7 @@ def _scan_plugin_dirs(snapshot=None):
             continue
         is_system = dir_name == 'system'
         pinfo = plugin_info_map.get(dir_name, {})
-        has_entry = os.path.isfile(os.path.join(dir_path, 'main.py'))
-        if not has_entry:
+        if not find_entry(dir_path):
             continue
         files = _scan_py_files(dir_path, read_meta=False)
         if not files:
@@ -204,10 +198,10 @@ def _scan_plugin_dirs(snapshot=None):
 
         # 标记文件级别的 enabled
         for f in files:
-            stem = f['name'][:-3] if f['name'].endswith('.py') else f['name']
-            if persist_disabled or f'{dir_name}/{stem}' in disabled_set:
+            key = plugin_key(f'{dir_name}/{f["name"]}')
+            if persist_disabled or key in disabled_set:
                 f['enabled'] = False
-            f['allowed_bots'] = bots_map.get(f'{dir_name}/{stem}', [])
+            f['allowed_bots'] = bots_map.get(key, [])
 
         loaded = dir_name in plugin_info_map
         dirs.append(
@@ -253,14 +247,12 @@ async def handle_toggle_plugin(request: web.Request):
     if not pm:
         return web.json_response({'success': False, 'message': '插件管理器未初始化'}, status=503)
 
-    stem = file.removesuffix('.py')
-    is_entry = not stem or stem in ('main', name)
-    key = name if is_entry else f'{name}/{stem}'
+    key = plugin_switch_key(f'{name}/{file}')
     try:
         async with _context.extension_lock(plugin_dir):
             was_disabled = pm.is_disabled(key)
             await (pm.enable_plugin if action == 'enable' else pm.disable_plugin)(key)
-            if is_entry:
+            if key == name:
                 if action == 'enable' and name not in pm.plugins:
                     try:
                         await pm.reload(name)
@@ -333,20 +325,24 @@ async def handle_create_plugin(request: web.Request):
     body = await json_body(request)
     directory = body.get('directory', '')
     filename = body.get('filename', '')
-    if not directory or not filename:
+    if not isinstance(directory, str) or not directory or not isinstance(filename, str) or not filename:
         return web.json_response({'success': False, 'message': '缺少参数'}, status=400)
     if not filename.endswith('.py'):
         filename += '.py'
+    directory, filename = _context.plugin_source_parts(directory, filename)
     pdir = plugins_dir()
-    target_dir = os.path.join(pdir, directory)
-    if not await run_sync(is_within, pdir, target_dir):
-        return web.json_response({'success': False, 'message': '无效目录'}, status=403)
-    plugin_path = os.path.join(target_dir, filename)
-    async with _plugin_lock(target_dir):
-        failure = await finish_in_thread(_create_entry, pdir, plugin_path)
+    async with _context.extension_lock(os.path.join(pdir, directory)):
+        try:
+            target = await run_sync(_context.plugin_source_target, pdir, directory, filename)
+        except PermissionError as error:
+            return web.json_response({'success': False, 'message': str(error)}, status=403)
+        failure = await finish_in_thread(_create_entry, pdir, str(target))
     if failure:
         return web.json_response({'success': False, 'message': failure[0]}, status=failure[1])
-    return web.json_response({'success': True, 'message': '插件已创建', 'path': plugin_path.replace('\\', '/')})
+    return web.json_response({
+        'success': True, 'message': f'已创建 {target.relative_to(pdir).as_posix()}',
+        'plugin_name': directory, 'filename': target.name, 'path': target.as_posix(),
+    })
 
 
 async def handle_create_folder(request: web.Request):
@@ -379,11 +375,15 @@ async def handle_get_plugin_bots(request: web.Request):
     pm = get_pm()
     if not pm:
         return web.json_response({'success': False, 'message': '插件管理器未初始化'}, status=503)
+    bindings = pm.get_plugin_bots()
+    connected = _common.connected_ids()
+    # 面板按原始标识勾选，已配置的别名和离线账号也需要能取消绑定。
+    configured = {bot for bots in bindings.values() for bot in bots}
     return web.json_response(
         {
             'success': True,
-            'plugin_bots': pm.get_plugin_bots(),
-            'bots': _common.connected_ids(),
+            'plugin_bots': bindings,
+            'bots': [*connected, *sorted(configured.difference(connected))],
             'mode': 'all',
         }
     )

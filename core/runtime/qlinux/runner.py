@@ -23,7 +23,7 @@ from typing import Any
 import aiohttp
 
 from core.foundation.archives import safe_extract_tar, safe_extractall
-from core.foundation.json_utils import loads_async
+from core.foundation.json_utils import JSON_THREAD_THRESHOLD, estimate_json_bytes, loads_async
 from core.foundation.tasks import finish_in_thread, invoke_callback
 from core.protocols.onebot.contract import normalize_int, normalize_role
 from core.protocols.onebot.event import normalize_event
@@ -63,8 +63,8 @@ _FALLBACK_MIRRORS = [
 ]
 
 _MAX_RUNNER_ARCHIVE_SIZE = 256 * 1024 * 1024
-# Runner RPC 每行传输一个 JSON 对象，大型成员列表需要更大的读取上限。
-_MAX_RUNNER_LINE_SIZE = 64 * 1024 * 1024
+# stdout 分块读取，StreamReader 只需为少量预读留空间。完整帧另行限长。
+_RUNNER_READ_BUFFER = 256 * 1024
 _MAX_RUNNER_FRAME_SIZE = 128 * 1024 * 1024
 
 
@@ -242,7 +242,7 @@ class RunnerDownloader:
 # ==================== Runner 子进程 (JSON-RPC over stdio) ====================
 
 
-async def _runner_frames(stdout: asyncio.StreamReader) -> AsyncIterator[bytes]:
+async def _runner_frames(stdout: asyncio.StreamReader) -> AsyncIterator[bytes | bytearray]:
     """按换行分帧。跨块超限时丢弃到下一换行，保留同一块中的其它完整帧。"""
     buffer = bytearray()
     skipping = False
@@ -261,17 +261,28 @@ async def _runner_frames(stdout: asyncio.StreamReader) -> AsyncIterator[bytes]:
             elif complete:
                 if buffer:
                     buffer.extend(chunk[start:end])
-                    yield bytes(buffer)
-                    buffer.clear()
+                    # json.loads 可直接读取 bytearray，避免大帧再复制一次。
+                    yield buffer
+                    buffer = bytearray()
                 elif end > start:
                     yield chunk[start:end]
             else:
                 buffer.extend(chunk[start:])
             start = end + 1
-    if buffer.strip():
+    if buffer and not buffer.isspace():
         log.warning('QLinux runner stdout 在 EOF 前收到未完整帧 (%d bytes)', len(buffer))
     if dropped:
         log.warning('QLinux runner 丢弃超限 stdout 数据: %d bytes', dropped)
+
+
+def _encode_rpc(request: dict) -> bytes:
+    return (json.dumps(request, ensure_ascii=False, separators=(',', ':')) + '\n').encode('utf-8')
+
+
+async def _discard_stdout(stream: asyncio.StreamReader) -> None:
+    """读取任务已取消时继续排空管道，避免子进程退出后 wait 仍等待管道关闭。"""
+    while await stream.read(64 * 1024):
+        pass
 
 
 class RunnerRPC:
@@ -296,6 +307,7 @@ class RunnerRPC:
         self._alive = False
         self._stopping = False
         self._lock = asyncio.Lock()
+        self._write_lock = asyncio.Lock()
 
     @property
     def sign_server(self) -> str:
@@ -331,7 +343,7 @@ class RunnerRPC:
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                     env=env,
-                    limit=_MAX_RUNNER_LINE_SIZE,
+                    limit=_RUNNER_READ_BUFFER,
                 )
                 self._alive = True
                 self._sign_failure = None
@@ -385,42 +397,64 @@ class RunnerRPC:
         if reader_task:
             reader_task.cancel()
             await asyncio.gather(reader_task, return_exceptions=True)
-        if self._proc and self._proc.returncode is None:
-            try:
-                self._proc.terminate()
-                await asyncio.wait_for(self._proc.wait(), timeout=5)
-            except (TimeoutError, ProcessLookupError):
-                if self._proc.returncode is None:
-                    with contextlib.suppress(ProcessLookupError):
-                        self._proc.kill()
-                    await self._proc.wait()
-        if self._stderr_task:
-            self._stderr_task.cancel()
-            await asyncio.gather(self._stderr_task, return_exceptions=True)
-            self._stderr_task = None
-        self._proc = None
         # 所有挂起请求立即失败
         for fut in self._pending.values():
             if not fut.done():
                 fut.set_exception(RuntimeError('runner 已停止'))
         self._pending.clear()
+        proc = self._proc
+        drain = asyncio.create_task(_discard_stdout(proc.stdout)) if proc and proc.stdout else None
+        try:
+            if proc and proc.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.terminate()
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=5)
+                except (TimeoutError, asyncio.CancelledError) as error:
+                    if proc.returncode is None:
+                        with contextlib.suppress(ProcessLookupError):
+                            proc.kill()
+                        await proc.wait()
+                    if isinstance(error, asyncio.CancelledError):
+                        raise
+            if drain:
+                await drain
+        finally:
+            readers = [task for task in (drain, self._stderr_task) if task is not None]
+            for task in readers:
+                task.cancel()
+            await asyncio.gather(*readers, return_exceptions=True)
+            self._stderr_task = None
+            self._proc = None
 
     async def call(self, method: str, params: dict | None = None, timeout: float = 60) -> Any:
         """发起 RPC 请求并等待响应。"""
         if not self.alive:
             raise RuntimeError('runner 未运行')
-        if self._proc is None or self._proc.stdin is None:
+        proc = self._proc
+        if proc is None or proc.stdin is None:
             raise RuntimeError('runner 标准输入不可用')
         self._id_counter += 1
         rid = f'q{self._id_counter}'
-        payload = json.dumps({'id': rid, 'method': method, 'params': params or {}},
-                             ensure_ascii=False, separators=(',', ':'))
+        writer = proc.stdin
         fut = asyncio.get_running_loop().create_future()
-        self._pending[rid] = fut
         try:
             async with asyncio.timeout(timeout):
-                self._proc.stdin.write(payload.encode('utf-8') + b'\n')
-                await self._proc.stdin.drain()
+                # 仅串行化编码和写入。管道背压时避免所有并发调用都先写入大块数据。
+                async with self._write_lock:
+                    if self._proc is not proc or not self.alive:
+                        raise RuntimeError('runner 已停止')
+                    request = {'id': rid, 'method': method, 'params': params or {}}
+                    if estimate_json_bytes(request, limit=JSON_THREAD_THRESHOLD) > JSON_THREAD_THRESHOLD:
+                        payload = await asyncio.to_thread(_encode_rpc, request)
+                        if self._proc is not proc or not self.alive:
+                            raise RuntimeError('runner 已停止')
+                    else:
+                        payload = _encode_rpc(request)
+                    self._pending[rid] = fut
+                    writer.write(payload)
+                    del payload
+                    await writer.drain()
                 return await fut
         finally:
             self._pending.pop(rid, None)
@@ -435,6 +469,32 @@ class RunnerRPC:
         if not future.cancelled() and (error := future.exception()) is not None:
             log.error('QLinux runner 退出恢复回调失败', exc_info=error)
 
+    async def _dispatch_frame(self, raw: bytes | bytearray) -> None:
+        try:
+            data = await loads_async(raw)
+        except (ValueError, RecursionError):
+            log.warning('QLinux runner 输出非 JSON，已忽略该行')
+            return
+        if not isinstance(data, dict):
+            return
+        if 'event' in data:
+            try:
+                await invoke_callback(self._event_handler, data)
+            except asyncio.CancelledError:
+                task = asyncio.current_task()
+                if task is None or task.cancelling():
+                    raise
+                log.warning('QLinux 事件回调的子任务已取消，继续读取后续消息')
+            except Exception:
+                log.exception('QLinux 事件处理异常')
+        elif 'id' in data:
+            fut = self._pending.pop(str(data['id']), None)
+            if fut and not fut.done():
+                if 'error' in data:
+                    fut.set_exception(RuntimeError(data['error']))
+                else:
+                    fut.set_result(data.get('result'))
+
     async def _read_loop(self) -> None:
         if self._proc is None or self._proc.stdout is None:
             raise RuntimeError('runner 标准输出不可用')
@@ -446,30 +506,9 @@ class RunnerRPC:
                     await asyncio.sleep(0)
                     frames = 0
                 frames += 1
-                try:
-                    data = await loads_async(raw)
-                except (ValueError, RecursionError):
-                    log.warning('QLinux runner 输出非 JSON，已忽略该行')
-                    continue
-                if not isinstance(data, dict):
-                    continue
-                if 'event' in data:
-                    try:
-                        await invoke_callback(self._event_handler, data)
-                    except asyncio.CancelledError:
-                        task = asyncio.current_task()
-                        if task is None or task.cancelling():
-                            raise
-                        log.warning('QLinux 事件回调的子任务已取消，继续读取后续消息')
-                    except Exception:
-                        log.exception('QLinux 事件处理异常')
-                elif 'id' in data:
-                    fut = self._pending.pop(str(data['id']), None)
-                    if fut and not fut.done():
-                        if 'error' in data:
-                            fut.set_exception(RuntimeError(data['error']))
-                        else:
-                            fut.set_result(data.get('result'))
+                await self._dispatch_frame(raw)
+                # 等待下一帧可能耗时很长，不保留上个响应的缓冲区和 Future。
+                del raw
         except asyncio.CancelledError:
             pass
         except Exception:  # noqa: BLE001

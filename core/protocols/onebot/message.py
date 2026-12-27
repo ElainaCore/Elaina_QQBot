@@ -6,9 +6,11 @@ from typing import Any
 
 from core.protocols.onebot.contract import normalize_message_kind
 
-_CQ_PATTERN = re.compile(r'\[CQ:([^,\]]+)((?:,[^\]]*)?)\]')
+# 无效的 CQ 前缀应保留作文本，不能跨过下一个左括号吞掉有效消息段。
+_CQ_PATTERN = re.compile(r'\[CQ:([^,\[\]=\s]+)((?:,[^,\[\]=\s]+=[^,\[\]]*)*)\]')
 _ACTION_SUFFIX = re.compile(r'_(?:async|rate_limited)$', re.IGNORECASE)
 _SEND_ACTIONS = frozenset({'send_msg', 'send_group_msg', 'send_private_msg'})
+_FORWARD_ACTIONS = frozenset({'send_forward_msg', 'send_group_forward_msg', 'send_private_forward_msg'})
 
 
 def _cq_decode(value: str) -> str:
@@ -82,7 +84,7 @@ def normalize_message(message: Any, *, auto_escape: bool = False) -> list[dict]:
         elif data is None:
             normalized_data = {}
         else:
-            # 少数协议端把 json/xml 的内容直接放在 data 字段；转换为
+            # 兼容直接把 json/xml 字符串放在 data 字段的简写。
             normalized_data = {'data': data}
         if segment_type == 'text' and 'text' in normalized_data:
             normalized_data['text'] = str(normalized_data['text'])
@@ -103,9 +105,21 @@ def segments_to_cq(segments: list[dict]) -> str:
         if segment_type == 'text':
             parts.append(_cq_encode_text(data.get('text') or ''))
             continue
-        fields = ','.join(f'{key}={encoded}' for key, value in data.items() if value is not None and (encoded := _cq_encode(value)))
+        fields = ','.join(f'{key}={_cq_encode(value)}' for key, value in data.items() if value is not None)
         parts.append(f'[CQ:{segment_type}{"," if fields else ""}{fields}]')
     return ''.join(parts)
+
+
+def resolve_send_message_type(action: str, params: dict) -> str:
+    """专用动作优先，其次按显式类型和目标判断。临时私聊也可能带 group_id。"""
+    if action in {'send_group_msg', 'send_group_forward_msg'}:
+        return 'group'
+    if action in {'send_private_msg', 'send_private_forward_msg'}:
+        return 'private'
+    requested = params.get('message_type')
+    if requested not in (None, ''):
+        return str(normalize_message_kind(requested, default=''))
+    return 'group' if params.get('group_id') not in (None, '', 0, '0') else 'private'
 
 
 def normalize_action_request(action: str, params: dict | None) -> tuple[str, dict]:
@@ -117,14 +131,12 @@ def normalize_action_request(action: str, params: dict | None) -> tuple[str, dic
             normalized_params['message'],
             auto_escape=_as_bool(normalized_params.get('auto_escape')),
         )
-    if normalized_action in {'send_group_msg', 'send_group_forward_msg'}:
-        normalized_params['message_type'] = 'group'
-    elif normalized_action in {'send_private_msg', 'send_private_forward_msg'}:
-        normalized_params['message_type'] = 'private'
-    elif normalized_action == 'send_msg':
-        requested_type = normalized_params.get('message_type')
-        if requested_type in (None, ''):
-            requested_type = 'group' if normalized_params.get('group_id') is not None else 'private'
-        message_type = normalize_message_kind(requested_type)
+    if normalized_action in _SEND_ACTIONS or normalized_action in _FORWARD_ACTIONS:
+        message_type = resolve_send_message_type(normalized_action, normalized_params)
+        if not message_type:
+            raise ValueError('message_type 必须是 group 或 private')
+        target = 'group_id' if message_type == 'group' else 'user_id'
+        if normalized_params.get(target) in (None, '', 0, '0'):
+            raise ValueError(f'{normalized_action} 缺少 {target}')
         normalized_params['message_type'] = message_type
     return normalized_action, normalized_params

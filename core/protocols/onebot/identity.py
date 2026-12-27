@@ -5,7 +5,13 @@ from __future__ import annotations
 import hashlib
 from typing import Any
 
-from core.protocols.onebot.contract import normalize_int
+from core.protocols.onebot.contract import FIELD_ALIASES, copy_canonical_fields, normalize_int
+
+_SEQUENCE_FIELDS = (
+    'real_seq', *FIELD_ALIASES['real_seq'],
+    'message_seq', *FIELD_ALIASES['message_seq'], 'msg_seq', 'sequence',
+)
+_SEQUENCE_KEYS = frozenset(_SEQUENCE_FIELDS)
 
 
 def hash_message_id(sequence: int, session_id: int, event_name: str) -> int:
@@ -46,40 +52,33 @@ def message_id(
     )
 
 
-def _as_int(value: Any, fallback: int = 0) -> int:
-    """宽松整数转换；非数字 (如外部协议端的字符串 ID) 回退而不抛异常。"""
-    return normalize_int(value, fallback)
+def explicit_message_sequence(data: dict[str, Any]) -> int:
+    """缓存和动作只读取协议序号，不能拿框架生成的消息 ID 代替。"""
+    for key in _SEQUENCE_FIELDS:
+        if key in data and (value := normalize_int(data[key])):
+            return value
+    return 0
+
+
+def normalize_identity_fields(data: dict[str, Any]) -> None:
+    """在入口展开别名后、移除原始字段前确定 ID 和序号。"""
+    message_id = normalize_int(data.get('message_id'))
+    message_seq = normalize_int(data.get('message_seq')) or normalize_int(data.get('msg_seq'))
+    sequence = explicit_message_sequence(data)
+    # 有序号字段时，0 表示无可用序号。仅旧事件完全缺少该字段时沿用消息 ID。
+    if not sequence and _SEQUENCE_KEYS.isdisjoint(data):
+        sequence = message_id
+    data['message_id'] = message_id or sequence
+    data['real_id'] = normalize_int(data.get('real_id')) or data['message_id']
+    data['message_seq'] = message_seq or sequence
+    data['real_seq'] = sequence
 
 
 def normalize_message_identity(payload: dict[str, Any], fallback_self_id: str = "") -> dict[str, Any]:
     """补齐 message_id、message_seq、real_id 与 real_seq。"""
-    data = dict(payload)
+    data = copy_canonical_fields(payload)
     if fallback_self_id and data.get("self_id") in (None, "", 0, "0"):
         data["self_id"] = str(fallback_self_id)
 
-    def first_value(*keys: str) -> Any:
-        for key in keys:
-            value = data.get(key)
-            if value not in (None, "", 0, "0"):
-                return value
-        return 0
-
-    sequence_keys = (
-        "real_seq", "realSeq", "message_seq", "messageSeq", "sequence",
-        "msg_seq", "msgSeq",
-    )
-    # OneBot message_id may be a framework-generated hash, not the protocol
-    # sequence used by QQ packets. Only legacy events without any sequence
-    # field may fall back to message_id.
-    sequence_value = first_value(*sequence_keys)
-    if not sequence_value and not any(key in data for key in sequence_keys):
-        sequence_value = first_value("message_id", "messageId", "msg_id", "msgId")
-    sequence = _as_int(sequence_value, 0)
-    message_seq = _as_int(first_value("message_seq", "messageSeq", "msg_seq", "msgSeq"), sequence) or sequence
-    real_seq = _as_int(first_value("real_seq", "realSeq"), message_seq) or message_seq
-    message_value = _as_int(first_value("message_id", "messageId", "msg_id", "msgId"), real_seq) or real_seq
-    data["message_id"] = message_value
-    data["message_seq"] = message_seq
-    data["real_id"] = _as_int(first_value("real_id", "realId"), message_value) or message_value
-    data["real_seq"] = real_seq
+    normalize_identity_fields(data)
     return data

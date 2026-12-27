@@ -4,11 +4,34 @@ function normalizeMessageTime(value) {
   return raw > 1e10 ? Math.floor(raw / 1e3) : Math.floor(raw);
 }
 
+// 并发上报共享同一结果。只有成功的记录进入有界去重表，失败后可以重试。
+export class MessageDelivery {
+  constructor(limit) {
+    this.limit = Math.max(1, Math.floor(Number(limit)));
+    this.pending = new Map();
+    this.seen = new Set();
+  }
+
+  async run(key, work) {
+    if (key && this.seen.has(key)) return true;
+    if (key && this.pending.has(key)) return this.pending.get(key);
+    const result = Promise.resolve(work()).then((value) => {
+      if (value === false) return false;
+      if (key) {
+        this.seen.add(key);
+        if (this.seen.size > this.limit) this.seen.delete(this.seen.values().next().value);
+      }
+      return true;
+    }).finally(() => this.pending.delete(key));
+    if (key) this.pending.set(key, result);
+    return result;
+  }
+}
+
 export class IncomingMessageGate {
   constructor(startedAt = Math.floor(Date.now() / 1e3), maxSeen = 1000) {
     this.startedAt = Math.floor(Number(startedAt));
-    this.maxSeen = Math.max(1, Math.floor(Number(maxSeen)));
-    this.seen = new Map();
+    this.delivery = new MessageDelivery(maxSeen);
   }
 
   inspect(msg, options = {}) {
@@ -29,15 +52,10 @@ export class IncomingMessageGate {
     }
 
     const messageId = String(msg?.msgId ?? msg?.msg_id ?? msg?.messageId ?? "").trim();
-    if (!messageId) return { accept: true, reason: "live" };
+    if (!messageId || messageId === "0") return { accept: true, reason: "live" };
     const key = `${msg?.chatType || ""}:${msg?.peerUid || msg?.peerUin || ""}:${messageId}`;
-    if (this.seen.has(key)) return { accept: false, reason: "duplicate" };
-
-    this.seen.set(key, true);
-    if (this.seen.size > this.maxSeen) {
-      this.seen.delete(this.seen.keys().next().value);
-    }
-    return { accept: true, reason: "live" };
+    if (this.delivery.seen.has(key)) return { accept: false, reason: "duplicate" };
+    return { accept: true, reason: "live", key };
   }
 }
 

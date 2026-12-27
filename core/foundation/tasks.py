@@ -8,7 +8,7 @@ from typing import Any, TypeVar
 T = TypeVar('T')
 
 
-async def finish_before_cancel(worker: asyncio.Task[T]) -> T:
+async def finish_before_cancel(worker: asyncio.Future[T]) -> T:
     """等待已开始的操作结束，保留调用方的取消语义。"""
     cancelled = None
     while not worker.done():

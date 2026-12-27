@@ -100,7 +100,8 @@ def _transform_lifecycle_rows(rows: list, bot_qq: str = '') -> list:
     for r in rows:
         event_type = r.get('message_type', '')
         raw_data = r.get('raw_data', '')
-        raw_payload = _json_object(raw_data)
+        raw_response = _raw_response(r)
+        raw_payload = raw_response if isinstance(raw_response, dict) else {}
         sub_type = str(raw_payload.get('sub_type') or '')
         user_id = str(r.get('user_id', '') or raw_payload.get('user_id') or '')
         group_id = str(r.get('group_id', '') or raw_payload.get('group_id') or '')
@@ -117,7 +118,7 @@ def _transform_lifecycle_rows(rows: list, bot_qq: str = '') -> list:
             'location': f'群 {group_id}' if group_id else f'QQ {user_id}' if user_id else '',
             'content': r.get('content', ''),
             'raw_message': raw_data,
-            'raw_response': _raw_response(r),
+            'raw_response': raw_response,
         })
     return result
 

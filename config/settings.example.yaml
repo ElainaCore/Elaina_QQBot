@@ -23,6 +23,7 @@ embedded_qq:
   bridge_port_start: 30010                     # 账号服务端口起点，后续账号依次递增
   command: ""                                  # 可选兼容启动命令；留空使用内置启动器
   qq_path: ""                                  # QQ.exe/qq 路径，留空自动探测
+  linux_runtime: "auto"                        # auto 依次尝试 builtin（QQ 自带 Node.js）、node（系统 Node.js）、electron（桌面或 Xvfb），也可固定其中一种
   windows_hook_launch: false                   # Windows 内置 HookQQ；开启后才在框架启动时校验版本并恢复账号
   packet_backend: "auto"                       # PB 原始发包后端；auto 自动匹配 QQ 精确版本
   packet_verbose: false                         # 输出原始包原生 Hook 详细日志
@@ -52,12 +53,25 @@ qlinux:
   sign_health_path: "health"                   # 相对服务根路径，/ 开头则相对站点根路径，空字符串关闭
   resume_on_disconnect: true                  # 仅在网络断开时尝试一次，主动退出或被踢不会重登
 
+# 事件分发
+events:
+  max_concurrency: 32                      # 同时处理的会话数，同一会话保持串行
+  max_pending: 2000                        # 全部账号排队和执行中的事件总数上限
+  max_pending_per_session: 0               # 单个账号下单会话的上限，0 表示只使用全局上限
+  max_pending_bytes: 134217728             # 排队和执行中的事件数据估算上限（字节，128 MiB）
+  # 正向和反向 WS 共用。调度队列满时先缓冲，再暂存到系统临时目录，重启不保留。
+  ws_max_buffered: 65536                   # 普通缓冲条数，含等待调度的临时库记录
+  ws_buffer_bytes: 8388608                 # 普通缓冲的事件数据估算预算（8 MiB）
+  ws_spool_bytes: 536870912                # 暂存事件的估算预算（512 MiB），不含 SQLite 额外开销
+  ws_reply_reserve_bytes: 4194304          # 普通缓冲耗尽且同连接有待回包时的额外预算（4 MiB，最多 4096 条）
+
 # 日志配置
 logging:
   dir: "log"                               # 日志根目录
   insert_interval: 2                       # 批量写入间隔(秒)
   max_batch_size: 500                      # 单次事务最多写入条数
-  max_queue_entries: 100000                # 内存待写队列总上限
+  max_queue_entries: 100000                # 待写日志总条数上限
+  max_queue_bytes: 134217728               # 待写日志数据估算上限（字节，128 MiB）
   retention_days: 30                       # 日志保留天数
   wal_mode: true                           # SQLite WAL模式
 

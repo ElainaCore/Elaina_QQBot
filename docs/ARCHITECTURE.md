@@ -42,6 +42,8 @@ main.py
 
 ## 统一事件管线
 
+正常启动时，应用在接收网络请求前装配事件管线。只嵌入事件调度时，可用 `Application(adapter=adapter, event_dispatcher=dispatcher)` 显式传入组件，随后调用 `await app.ingest_event(payload)`。省略适配器时由应用创建。未启动且未传入调度器的应用会拒收事件。配置热更新和停机都通过同一条管线执行，`await app.shutdown()` 会关闭传入的调度器和适配器。
+
 ```text
 内置 QQ ─┐
 QQ 注入 ─┼─> OneBot 固定字段 -> EventPipeline -> EventDispatcher -> Application._process_event
@@ -53,14 +55,47 @@ on_raw_event -> before_event -> 日志入队 -> 插件拦截、匹配与处理 -
 
 `core/protocols/onebot/contract.py` 是字段、渠道、排序键和幂等键的唯一契约；入口兼容别名只在这里读取一次。
 
-1. `EventPipeline` 对具有可靠标识的事件跨入口去重。默认窗口为 5 秒，最多保留 8192 个键。窗口从首次入队开始计算，重复上报不延长窗口。队列满时拒绝新事件，允许上游稍后重试。
+1. `EventPipeline` 对具有可靠标识的事件跨入口去重。最近记录默认保留 5 秒、最多 8192 个键，重复上报不延长窗口。WS 在缓冲、排队和执行期间单独保留在途键，处理结束后进入最近记录。其他入口从首次入队开始计算。
 2. `EventDispatcher` 按机器人账号和会话维持顺序。同群的消息和撤回通知排进同一队列。私聊收信按发送者、发信按目标归入同一会话。默认最多运行 32 个分发任务，共容纳 2000 条待处理或执行中的事件。等待中的会话只排队。每处理完一条事件，仍有积压的会话排回队尾，让其他会话也能获得处理机会。
 3. `Application` 绑定入口账号，广播 `on_raw_event`，再运行 `before_event`。前置钩子返回 `None` 时跳过日志与插件处理。已经进入处理流程的事件通过 `finally` 触发 `after_event`，包括被拦截、未命中和处理失败的事件。
 4. `PluginManager` 按事件类型索引候选处理器，检查账号、场景、权限、过滤器和冷却。消息依次尝试原文、增减一个前导斜杠、兜底处理器，任一阶段命中就停止尝试后续阶段。
 
-面板系统信息接口提供 `event_pipeline` 的接收、拒绝、无效、过载、重复和待处理计数，以及 `log_queue` 的排队数、丢弃数与上限。这些计数来自当前进程内存。
+### 会话容量与过载
+
+事件大小按规范化后的数据和插件可编辑的消息段容器估算。CQ 字符串、数组和简写消息都按展开后保留的对象计费。各层的内存预算、超限处理及复测方法见[运行时容量与性能验证](RUNTIME_LIMITS.md)。
+
+`config/settings.yaml` 的 `events` 配置支持热更新。旧配置缺少这些字段时使用以下默认值。
+
+| 字段 | 默认值 | 生效范围 |
+| --- | ---: | --- |
+| `max_concurrency` | 32 | 同时执行的会话数。调高后立即调度等待中的会话，调低后让已启动任务自然结束 |
+| `max_pending` | 2000 | 调度器中全部账号排队和执行中的事件总数 |
+| `max_pending_bytes` | 134217728 | 调度器中的事件估算字节数，含规范化数据和可编辑消息段副本 |
+| `max_pending_per_session` | 0 | 同一账号、同一会话的排队和执行总数。0 关闭这项限制，全局限制仍有效 |
+| `ws_max_buffered` | 65536 | 正向和反向 WS 共享的普通缓冲条数，含等待调度的临时库记录 |
+| `ws_buffer_bytes` | 8388608 | 普通内存缓冲的估算字节预算 |
+| `ws_spool_bytes` | 536870912 | 临时 SQLite 数据对应的事件估算字节预算 |
+| `ws_reply_reserve_bytes` | 4194304 | 仅同连接有在途动作时可额外使用的内存预算，最多 4096 条 |
+
+如果某个群频繁占满队列，可以把 `max_pending_per_session` 设为小于 `max_pending` 的正整数。例如全局上限为 2000、单会话上限为 256 时，一个群的第 257 条 WS 事件会等待调度，其他会话仍可使用剩余容量。下调上限不会移除已接收的事件。旧预算下已接收、超过新预算的单帧只能在空调度器里独立执行。
+
+HTTP 上报在容量不足或同会话已有 WS 缓冲时返回 503，拒收不占用去重键。若同一事件正等待 WS 容量或临时库写入确认，重复的 HTTP 上报也返回 503，重复的 WS 上报等待原申请结果。调度器或缓冲层实际接收后，重复上报才会按已接收处理。
+
+正反向 WS 读取回包时直接匹配所属连接和请求编号。上报无法直接调度时进入 `WebSocketBacklog`。同会话后来的帧不能越过前面的积压，其他会话轮转调度。临时库由一个按需启动的独立线程读写，避免与插件争用默认线程池。排空后关闭临时库，停机时关闭工作线程。
+
+面板系统信息接口中，`event_pipeline.pending` 等于执行数 `running` 加等待数 `waiting`。另看 `ws_buffered` 和 `ws_waiting` 判断调度器外的积压。单会话触限次数 `session_overloaded` 可以包含随后成功缓冲的 WS 事件。实际拒收看 `rejected`。这些计数随进程重启归零。容量耗尽、回包和故障边界见 [WebSocket 过载测试](WS_OVERFLOW.md)。
 
 每条事件入队时独立保存 `contextvars` 上下文。即使同一会话连续收到多条消息，前一条消息的处理器也不会改写下一条的上下文绑定。WebSocket 和 Lagrange 读取循环按顺序处理输入，每连续读取 64 帧就主动让出调度机会。
+
+### 开源实现对照
+
+| 参考实现 | 本框架的兼容边界 | 回归用例 |
+| --- | --- | --- |
+| [NapCat 发送目标解析（存档）](https://github.com/XingYunStar/NapCatQQ/blob/main/packages/napcat-onebot/action/msg/SendMsg.ts) | 临时私聊可以同时包含用户和来源群。按专用动作或显式消息类型选择收件人，回显和日志使用相同的私聊对端 | `test_send_routing.py` |
+| [SnowLuma 多账号与消息段约定（存档）](https://github.com/zhx57/SnowLuma#核心能力) | 不同账号独立统计连接和消息。Python 与内置 Node 桥兼容 JSON 消息段简写 | `test_transport_regressions.py`、`test_onebot_interop_regressions.py` |
+| [AstrBot 事件总线](https://github.com/AstrBotDevs/AstrBot/blob/master/astrbot/core/event_bus.py) | 入口与处理任务分开调度。ElainaQQ 按账号和会话串行处理，限制并发，并在插件切换时检查待执行的回调是否仍有效 | `test_session_pressure.py`、`test_plugin_runtime_regressions.py` |
+
+这些测试使用本地回环连接、临时数据库和模拟事件。它们检查协议与框架行为，真实账号的消息投递和各客户端构建版本仍需单独验证。
 
 ## 配置保存与热加载
 

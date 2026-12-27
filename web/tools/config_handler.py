@@ -49,7 +49,7 @@ def _public_settings(parsed: dict) -> dict:
 
 def _set_path(target: dict, path: str, value):
     parts = [part for part in str(path).split('.') if part]
-    if len(parts) != 2 or parts[0] not in {'server', 'web', 'owner', 'embedded_qq', 'qlinux', 'logging', 'pip'}:
+    if len(parts) != 2 or parts[0] not in {'server', 'web', 'owner', 'embedded_qq', 'qlinux', 'logging', 'events', 'pip'}:
         raise ValueError(f'不允许修改配置项: {path}')
     section, key = parts
     target.setdefault(section, {})
@@ -60,8 +60,12 @@ def _set_path(target: dict, path: str, value):
         'web': {'trust_forwarded_headers', 'trusted_proxies', 'framework_name', 'favicon_url'},
         'owner': {'ids'},
         'qlinux': {'enabled', 'sign_server', 'sign_health_path', 'resume_on_disconnect'},
-        'embedded_qq': {'enabled', 'bridge_port_start', 'command', 'qq_path', 'windows_hook_launch', 'packet_backend', 'packet_verbose', 'packet_o3_hook', 'data_dir', 'headless', 'single_process', 'rss_target_mb', 'swap_reclaim', 'self_message_enabled'},
-        'logging': {'dir', 'insert_interval', 'max_batch_size', 'max_queue_entries', 'retention_days', 'wal_mode'},
+        'embedded_qq': {'enabled', 'bridge_port_start', 'command', 'qq_path', 'linux_runtime', 'windows_hook_launch', 'packet_backend', 'packet_verbose', 'packet_o3_hook', 'data_dir', 'headless', 'single_process', 'rss_target_mb', 'swap_reclaim', 'self_message_enabled'},
+        'events': {
+            'max_concurrency', 'max_pending', 'max_pending_per_session', 'max_pending_bytes',
+            'ws_max_buffered', 'ws_buffer_bytes', 'ws_spool_bytes', 'ws_reply_reserve_bytes',
+        },
+        'logging': {'dir', 'insert_interval', 'max_batch_size', 'max_queue_entries', 'max_queue_bytes', 'retention_days', 'wal_mode'},
         'pip': {'auto_install', 'mirror'},
     }
     if key not in allowed[section]:
@@ -88,6 +92,15 @@ def _set_path(target: dict, path: str, value):
         ('embedded_qq', 'rss_target_mb'),
         ('logging', 'max_batch_size'),
         ('logging', 'max_queue_entries'),
+        ('logging', 'max_queue_bytes'),
+        ('events', 'max_pending_bytes'),
+        ('events', 'max_concurrency'),
+        ('events', 'max_pending'),
+        ('events', 'max_pending_per_session'),
+        ('events', 'ws_max_buffered'),
+        ('events', 'ws_buffer_bytes'),
+        ('events', 'ws_spool_bytes'),
+        ('events', 'ws_reply_reserve_bytes'),
         ('logging', 'retention_days'),
     }
     number_fields = {
@@ -101,6 +114,7 @@ def _set_path(target: dict, path: str, value):
         ('qlinux', 'sign_server'),
         ('qlinux', 'sign_health_path'),
         ('embedded_qq', 'qq_path'),
+        ('embedded_qq', 'linux_runtime'),
         ('embedded_qq', 'packet_backend'),
         ('embedded_qq', 'data_dir'),
         ('logging', 'dir'),
@@ -138,12 +152,20 @@ def _set_path(target: dict, path: str, value):
     if section == 'embedded_qq' and key == 'bridge_port_start' and not 1 <= value <= 65535:
         raise ValueError('账号服务端口必须在 1-65535 之间')
     positive_integer_fields = {
+        ('events', 'ws_max_buffered'),
+        ('events', 'ws_buffer_bytes'),
+        ('events', 'ws_spool_bytes'),
+        ('events', 'ws_reply_reserve_bytes'),
         ('logging', 'max_batch_size'),
         ('logging', 'max_queue_entries'),
+        ('logging', 'max_queue_bytes'),
+        ('events', 'max_pending_bytes'),
+        ('events', 'max_concurrency'),
+        ('events', 'max_pending'),
         ('logging', 'retention_days'),
     }
-    if (section, key) == ('embedded_qq', 'rss_target_mb') and value < 0:
-        raise ValueError('embedded_qq.rss_target_mb 不能小于 0')
+    if (section, key) in {('embedded_qq', 'rss_target_mb'), ('events', 'max_pending_per_session')} and value < 0:
+        raise ValueError(f'{path} 不能小于 0')
     if (section, key) in positive_integer_fields and value < 1:
         raise ValueError(f'{path} 必须大于 0')
     if (section, key) in number_fields and value < 0:
