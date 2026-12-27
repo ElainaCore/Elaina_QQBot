@@ -1,13 +1,21 @@
-# Elaina QQBot Web
+# Elaina_QQBot Web 面板
 
-Elaina QQBot 的独立 Web 前端源码仓库。
+面板前端源码在 [Elaina_QQBot 的 web 分支](https://github.com/ElainaCore/Elaina_QQBot/tree/web)。框架主分支保留 Python 面板接口和 `web/dist/` 构建产物。回归测试见 [ci 分支](https://github.com/ElainaCore/Elaina_QQBot/tree/ci)。
 
 ## 开发
 
-执行 npm install 后运行 npm run dev。开发服务器会把 /api 和 /ws 代理到 http://localhost:5201。
+在框架主工作区首次检出前端分支。已有工作树时，直接进入 `.fetch/web-ui`。
+
+```bash
+git fetch origin web
+git worktree add .fetch/web-ui web
+cd .fetch/web-ui
+npm ci
+npm run dev
+```
+
+开发服务器监听 5178 端口，`/api` 和 `/ws` 默认转发到 `http://127.0.0.1:5201`。可通过 `ELAINAQQ_WEBUI_BACKEND` 指定其他后端地址。
 
 ## 构建
 
-直接运行 npm run build，默认输出到本仓库的 dist/。
-
-需要直接发布到后端项目的 web/dist/ 时，将 ELAINA_QQBOT_BACKEND_DIR 设置为后端项目目录后再运行构建。后端也支持通过 ELAINA_QQBOT_WEB_DIST 直接加载本仓库构建出来的 dist/，无需复制文件。
+在前端工作树执行 `npm run build`，通过 TypeScript 检查后输出到当前目录的 `dist/`。确认构建产物后，将 `dist/` 的内容同步到框架主工作区的 `web/dist/`。只在 `web` 分支提交前端源码，在框架分支提交需要随框架发布的构建产物。

@@ -5,6 +5,7 @@ node_modules/
 
 # Build output and temporary files
 dist/
+dist-old/
 temp-dist/
 .vite/
 .cache/

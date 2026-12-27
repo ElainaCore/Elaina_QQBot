@@ -3,6 +3,8 @@ import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 
+const backend = process.env.ELAINAQQ_WEBUI_BACKEND ?? 'http://127.0.0.1:5201';
+
 export default defineConfig({
   base: '/web/',
   plugins: [tailwindcss(), react()],
@@ -10,10 +12,13 @@ export default defineConfig({
   server: {
     port: 5178,
     strictPort: false,
-    proxy: { '/api': { target: process.env.ELAINAQQ_WEBUI_BACKEND ?? 'http://127.0.0.1:5201', changeOrigin: true } },
+    proxy: {
+      '/api': { target: backend, changeOrigin: true },
+      '/ws': { target: backend, changeOrigin: true, ws: true },
+    },
   },
   build: {
-    outDir: path.resolve(process.cwd(), '../Elaina_QQBot/web/dist'),
+    outDir: 'dist',
     emptyOutDir: true,
     rolldownOptions: {
       output: {
