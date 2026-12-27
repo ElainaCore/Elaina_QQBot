@@ -53,15 +53,15 @@ function statusText(bot: ApiData) {
 
 function isQLinux(bot: ApiData) {
   return [bot.connection_type, bot.runtime_mode, bot.protocol, bot.channel]
-    .some((value) => ["QLinux", "QLinux 协议端", "Lagrange Linux"].includes(String(value)));
+    .some((value) => ["lagrange", "QLinux", "QLinux 协议端", "Lagrange Linux"].includes(String(value)));
 }
 
 function isEmbedded(bot: ApiData) {
-  return Boolean(bot.bot_id) && !isQLinux(bot);
+  return bot.channel === "embedded" || (!bot.channel && Boolean(bot.bot_id) && !isQLinux(bot) && !isInjected(bot));
 }
 
 function isInjected(bot: ApiData) {
-  return ["QQ 注入", "QQ 连接"].includes(String(bot.connection_type)) || ["QQ 注入", "QQ 连接"].includes(String(bot.runtime_mode));
+  return bot.channel === "injected" || ["QQ 注入", "QQ 连接"].includes(String(bot.connection_type)) || ["QQ 注入", "QQ 连接"].includes(String(bot.runtime_mode));
 }
 
 function AccountAvatar({ bot }: { bot: ApiData }) {
@@ -119,7 +119,7 @@ function EmbeddedAccountForm({
           <label className="block min-w-0 space-y-1.5 text-sm"><span className="font-medium">QQ 版本</span><select value={form.qq_version_key} onChange={(event) => onChange("qq_version_key", event.target.value)} className="h-10 w-full rounded-md border border-border bg-background px-3 text-sm">{compatible.map((item) => <option key={item.key} value={item.key}>{item.label} {item.version}</option>)}</select></label>
         </div>
         <div className="flex items-center justify-between rounded-lg border border-border/70 p-3 text-sm"><div><p className="font-medium">快捷登录</p><p className="mt-1 text-xs text-muted-foreground">优先复用本地 QQ 登录会话</p></div><ToggleSwitch value={form.force_quick_login} onChange={(value) => onChange("force_quick_login", value)} ariaLabel="快捷登录" /></div>
-        <div className="flex justify-end gap-2 border-t pt-4">{onCancel && <Button variant="outline" onClick={onCancel}>取消</Button>}<Button onClick={onSubmit} disabled={busy === "create"}>{busy === "create" ? <Loader2 className="size-4 animate-spin" /> : <Plus className="size-4" />}创建账号</Button></div>
+        <div className="flex justify-end gap-2 border-t pt-4">{onCancel && <Button variant="outline" onClick={onCancel}>取消</Button>}<Button onClick={onSubmit} disabled={busy === "create" || !compatible.some((item) => item.key === form.qq_version_key)}>{busy === "create" ? <Loader2 className="size-4 animate-spin" /> : <Plus className="size-4" />}创建账号</Button></div>
       </CardContent>
     </Card>
   );
@@ -170,7 +170,7 @@ function InjectedQQPage({
         <div className="grid gap-3 lg:grid-cols-2">
           {processes.map((process) => {
             const pid = Number(process.pid || 0);
-            const connected = process.status === "online" || process.hooked;
+            const connected = process.status === "online";
             const processBusy = busy === `inject:${pid}` || busy === `detach:${pid}`;
             return (
               <Card key={String(process.id || pid)}>
@@ -179,13 +179,13 @@ function InjectedQQPage({
                   <div className="min-w-0 flex-1">
                     <div className="console-toolbar flex flex-wrap items-center gap-2">
                       <h3 className="truncate text-sm font-medium">{process.name || process.process_name || "QQ"}</h3>
-                      <Badge variant={connected ? "success" : process.injected ? "warning" : "secondary"}>{connected ? "已连接" : process.injected ? "已注入" : "可注入"}</Badge>
+                      <Badge variant={connected ? "success" : process.injected ? "warning" : "secondary"}>{connected ? "已登录" : process.hooked ? "等待 QQ 登录" : process.injected ? "已注入" : "可注入"}</Badge>
                     </div>
                     <p className="mt-1 text-xs text-muted-foreground">PID {pid}{process.uin ? ` · QQ ${process.uin}` : ""}{process.memory_rss_mb ? ` · ${process.memory_rss_mb} MB` : ""}</p>
                     {process.path && <p className="mt-1 truncate text-xs text-muted-foreground" title={String(process.path)}>{process.path}</p>}
                     {process.error && <p className="mt-2 text-xs text-amber-600">{process.error}</p>}
                   </div>
-                  {connected ? (
+                  {connected || process.hooked ? (
                     <Button size="sm" variant="outline" disabled={processBusy} onClick={() => onDetach(process)}><Unplug className="size-3.5" />断开</Button>
                   ) : (
                     <Button size="sm" disabled={processBusy || (!process.can_load && !process.can_attach)} onClick={() => onInject(process)}>
@@ -231,8 +231,8 @@ export function AccessCenterPage() {
         api<ApiData>("/api/bots"),
         api<ApiData>("/api/qq/versions"),
         api<ApiData>("/api/qq/status"),
-        api<ApiData>("/api/system/info"),
-        api<ApiData>("/api/processes"),
+        api<ApiData>("/api/system/info").catch((): ApiData => ({})),
+        api<ApiData>("/api/processes").catch((): ApiData => ({ processes: [] })),
       ]);
       const nextVersions = Array.isArray(versionData.versions) ? versionData.versions : [];
       setBots(Array.isArray(botData.bots) ? botData.bots : []);
@@ -240,7 +240,7 @@ export function AccessCenterPage() {
       setQqStatus(statusData.status || {});
       setQqJobs(statusData.jobs && typeof statusData.jobs === "object" ? statusData.jobs : {});
       setProcesses(Array.isArray(processData.processes) ? processData.processes : []);
-      setPlatform(String(systemData.platform || (statusData.status?.install_strategy === "official_website" ? "windows" : "linux")));
+      setPlatform(String(statusData.status?.platform_info?.system || systemData.platform || "").toLowerCase());
       setForm((current) => ({
         ...current,
         qq_version_key: current.qq_version_key || String(nextVersions.find((item: ApiData) => item.recommended)?.key || nextVersions.find((item: ApiData) => item.compatible)?.key || ""),
@@ -254,11 +254,34 @@ export function AccessCenterPage() {
 
   useEffect(() => { void load(); }, [load]);
 
+  useEffect(() => {
+    if (busy || loading || (view === "embedded" && inlineEditorOpen) || addOpen || !["embedded", "accounts", "injected"].includes(view)) return;
+    let cancelled = false;
+    let timer: number;
+    const refresh = async () => {
+      try {
+        const data = await api<ApiData>(view === "injected" ? "/api/processes" : "/api/bots");
+        if (cancelled) return;
+        if (Array.isArray(data.bots)) setBots(data.bots);
+        if (Array.isArray(data.processes)) setProcesses(data.processes);
+        setLoadError("");
+      } catch (error) {
+        if (!cancelled) setLoadError(error instanceof Error ? error.message : "连接状态读取失败");
+      } finally {
+        if (!cancelled) timer = window.setTimeout(refresh, 3000);
+      }
+    };
+    timer = window.setTimeout(refresh, 3000);
+    return () => { cancelled = true; window.clearTimeout(timer); };
+  }, [busy, loading, inlineEditorOpen, addOpen, view]);
+
   const openAdd = () => {
-    // Account creation belongs to the embedded QQ tab. Injection and OneBot
-    // remain separate tabs and should never be part of this add flow.
-    setView("embedded");
-    setInlineEditorOpen(true);
+    if (view === "embedded") {
+      setInlineEditorOpen(true);
+      return;
+    }
+    setAddStep("choose");
+    setAddOpen(true);
   };
 
   const chooseOneBot = () => {
@@ -275,6 +298,7 @@ export function AccessCenterPage() {
       setForm((current) => ({ ...current, bot_id: "", nickname: "", uin: "" }));
       setAddOpen(false);
       setInlineEditorOpen(false);
+      setView("embedded");
       toast(windows ? "内置 HookQQ 账号已创建" : "内置 QQ 账号已创建");
       await load();
     } catch (error) {
@@ -315,7 +339,7 @@ export function AccessCenterPage() {
   };
 
   const detachInjected = async (bot: ApiData) => {
-    if (!bot.pid || !await dialog.confirm({ title: "断开连接", description: `断开 QQ ${bot.qq || bot.bot_qq} 的连接？`, confirmLabel: "断开", destructive: true })) return;
+    if (!bot.pid || !await dialog.confirm({ title: "断开连接", description: `断开 QQ ${bot.qq || bot.bot_qq || bot.uin || bot.pid} 的连接？`, confirmLabel: "断开", destructive: true })) return;
     setBusy(`detach:${bot.pid}`);
     try {
       await api(`/api/processes/${bot.pid}/detach`, { method: "POST", body: "{}" });
@@ -376,7 +400,7 @@ export function AccessCenterPage() {
     <section className="space-y-6">
       <div className="w-full overflow-x-auto pb-1">
         <div className="console-tabs inline-flex h-10 min-w-max items-center rounded-lg border border-border/70 bg-muted/40 p-1">
-          <button type="button" onClick={() => setView("accounts")} className={cn("flex h-8 items-center gap-2 rounded-md px-3 text-xs font-medium transition-colors", view === "accounts" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground")}><Bot className="size-3.5" />QQ 账号 <span className="tabular-nums">{bots.length}</span></button>
+          <button type="button" onClick={() => { setInlineEditorOpen(false); setView("accounts"); }} className={cn("flex h-8 items-center gap-2 rounded-md px-3 text-xs font-medium transition-colors", view === "accounts" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground")}><Bot className="size-3.5" />QQ 账号 <span className="tabular-nums">{bots.length}</span></button>
           <button type="button" onClick={() => setView("onebot")} className={cn("flex h-8 items-center gap-2 rounded-md px-3 text-xs font-medium transition-colors", view === "onebot" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground")}><Network className="size-3.5" />OneBot 接入</button>
           <button type="button" onClick={() => setView("qlinux")} className={cn("flex h-8 items-center gap-2 rounded-md px-3 text-xs font-medium transition-colors", view === "qlinux" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground")}><Monitor className="size-3.5" />QLinux 协议端</button>
           <button type="button" onClick={() => setView("injected")} className={cn("flex h-8 items-center gap-2 rounded-md px-3 text-xs font-medium transition-colors", view === "injected" ? "bg-background text-foreground shadow-sm" : "text-muted-foreground")}><MonitorSmartphone className="size-3.5" />注入 QQ <span className="tabular-nums">{externalProcesses.length}</span></button>
@@ -391,7 +415,7 @@ export function AccessCenterPage() {
       ) : (
         <>
           {view === "embedded" && inlineEditorOpen && !loading && <EmbeddedAccountForm form={form} compatible={compatible} busy={busy} windows={windows} onChange={(field, value) => setForm((current) => ({ ...current, [field]: value }))} onSubmit={() => void createEmbedded()} onCancel={() => setInlineEditorOpen(false)} />}
-          {view === "embedded" && !inlineEditorOpen && !loading && <div className="flex justify-end"><Button size="sm" onClick={openAdd}><Plus className="size-3.5" />添加内置 QQ</Button></div>}
+          {(view !== "embedded" || !inlineEditorOpen) && !loading && displayBots.length > 0 && <div className="flex justify-end"><Button size="sm" onClick={openAdd}><Plus className="size-3.5" />{view === "embedded" ? "添加内置 QQ" : "添加接入"}</Button></div>}
           {loading ? <div className="flex items-center justify-center gap-2 py-16 text-sm text-muted-foreground"><Loader2 className="size-4 animate-spin" />加载账号</div> : displayBots.length ? (
             <div className="account-grid grid gap-4 lg:grid-cols-2">
               {displayBots.map((bot, index) => {
@@ -402,7 +426,7 @@ export function AccessCenterPage() {
                 const running = Boolean(bot.pid || bot.connected || ["logging_in", "waiting_qr", "authorizing", "online"].includes(String(bot.status)));
                 const online = Boolean(bot.connected || bot.status === "online");
                 return (
-                  <Card key={botId || bot.bot_qq || index} className="account-card overflow-hidden">
+                  <Card key={[bot.channel, botId || bot.bot_qq || index, bot.pid].join("-")} className="account-card overflow-hidden">
                     <CardContent className="p-5 pt-6 sm:p-6">
                       <div className="flex min-h-12 items-center justify-between gap-3">
                         <div className="flex min-w-0 items-center gap-3"><AccountAvatar bot={bot} /><div className="min-w-0"><h3 className="truncate text-sm font-semibold">{bot.name || bot.nickname || bot.qq || bot.bot_qq || botId}</h3><p className="mt-1 truncate text-xs text-muted-foreground">QQ {bot.qq || bot.bot_qq || "等待登录"}</p></div></div>
@@ -410,8 +434,8 @@ export function AccessCenterPage() {
                       </div>
                       <div className="account-facts mt-4 grid grid-cols-2 gap-2 text-xs"><div className="rounded-md bg-muted/60 p-2.5"><span className="text-muted-foreground">接入方式</span><p className="mt-1 truncate font-medium">{bot.connection_type || bot.runtime_mode || (embedded ? "内置 QQ" : "OneBot")}</p></div><div className="rounded-md bg-muted/60 p-2.5"><span className="text-muted-foreground">运行信息</span><p className="mt-1 truncate font-medium">{bot.pid ? `PID ${bot.pid}` : bot.connected ? "连接正常" : "未连接"}</p></div></div>
                       {bot.error && <p className="mt-3 rounded-md bg-destructive/10 px-3 py-2 text-xs text-destructive">{bot.error}</p>}
-                      {(bot.qrcode || bot.qrcode_url) && <div className="mt-3 flex items-center gap-3 rounded-lg border border-border/70 p-3">{bot.qrcode ? <img className="size-24 rounded-md bg-white object-contain" src={String(bot.qrcode).startsWith("data:") ? String(bot.qrcode) : `data:image/png;base64,${bot.qrcode}`} alt="QQ 登录二维码" /> : <span className="grid size-16 place-items-center rounded-md bg-muted"><QrCode className="size-6" /></span>}<div><p className="text-sm font-medium">扫码登录 QQ</p><p className="mt-1 text-xs text-muted-foreground">使用手机 QQ 扫描二维码</p>{bot.qrcode_url && <a className="mt-2 inline-flex text-xs text-primary hover:underline" href={String(bot.qrcode_url)} target="_blank" rel="noreferrer">打开二维码链接</a>}</div></div>}
-                      {embedded && <div className="mt-4 grid gap-2 sm:grid-cols-[1fr_auto]"><select value={bot.qq_version_key || ""} disabled={running || busy.startsWith("version:")} onChange={(event) => void updateEmbedded(bot, "version", event.target.value)} className="h-10 min-w-0 rounded-md border border-border bg-background px-3 text-sm">{compatible.map((item) => <option key={item.key} value={item.key}>{item.label} {item.version}</option>)}</select><div className="flex h-10 items-center gap-2 rounded-md border border-border px-3 text-xs text-muted-foreground"><ToggleSwitch value={Boolean(bot.force_quick_login)} onChange={(value) => void updateEmbedded(bot, "quick-login", value)} ariaLabel="快捷登录" disabled={busy.startsWith("quick-login:")} />快捷登录</div></div>}
+                      {(bot.qrcode || bot.qrcode_url) && <div className="mt-3 flex items-center gap-3 rounded-lg border border-border/70 p-3">{bot.qrcode ? <img className="size-24 rounded-md bg-white object-contain" src={String(bot.qrcode).startsWith("data:") ? String(bot.qrcode) : `data:image/png;base64,${bot.qrcode}`} alt="QQ 登录二维码" /> : <span className="grid size-16 place-items-center rounded-md bg-muted"><QrCode className="size-6" /></span>}<div><p className="text-sm font-medium">扫码登录 QQ</p><p className="mt-1 text-xs text-muted-foreground">使用手机 QQ 扫描二维码</p>{/^https?:\/\//i.test(String(bot.qrcode_url)) && <a className="mt-2 inline-flex text-xs text-primary hover:underline" href={String(bot.qrcode_url)} target="_blank" rel="noreferrer">打开二维码链接</a>}</div></div>}
+                      {embedded && <div className="mt-4 grid gap-2 sm:grid-cols-[1fr_auto]"><select value={bot.qq_version_key || ""} disabled={running || busy.startsWith("version:")} onChange={(event) => void updateEmbedded(bot, "version", event.target.value)} className="h-10 min-w-0 rounded-md border border-border bg-background px-3 text-sm">{compatible.map((item) => <option key={item.key} value={item.key}>{item.label} {item.version}</option>)}</select><div className="flex h-10 items-center gap-2 rounded-md border border-border px-3 text-xs text-muted-foreground"><ToggleSwitch value={Boolean(bot.force_quick_login)} onChange={(value) => void updateEmbedded(bot, "quick-login", value)} ariaLabel="快捷登录" disabled={running || busy.startsWith("quick-login:")} />快捷登录</div></div>}
                       <div className="mt-4 flex flex-wrap gap-2">
                         {embedded && (running ? <Button size="sm" variant="outline" disabled={busy === `stop:${botId}`} onClick={() => void botAction(bot, "stop")}><Square className="size-3.5" />停止</Button> : <Button size="sm" disabled={busy === `start:${botId}`} onClick={() => void botAction(bot, "start")}><Play className="size-3.5" />启动登录</Button>)}
                         {embedded && <Button size="sm" variant="outline" disabled={!running || busy === `qr/refresh:${botId}`} onClick={() => void botAction(bot, "qr/refresh")}><QrCode className="size-3.5" />刷新二维码</Button>}
@@ -425,13 +449,26 @@ export function AccessCenterPage() {
                 );
               })}
             </div>
-          ) : inlineEditorOpen ? null : <div className="panel-empty rounded-lg border border-dashed border-border p-12 text-center"><Bot className="mx-auto size-9 text-muted-foreground/35" /><h3 className="mt-4 text-sm font-medium">{view === "embedded" ? "还没有内置 QQ 账号" : "还没有 QQ 账号"}</h3><p className="mt-1 text-xs text-muted-foreground">{windows ? "使用下方按钮添加 QQ 接入" : "使用下方按钮添加内置 QQ"}</p><Button className="mt-4" size="sm" onClick={openAdd}><Plus className="size-3.5" />{windows ? "添加接入" : "添加内置 QQ"}</Button></div>}
+          ) : inlineEditorOpen ? null : <div className="panel-empty rounded-lg border border-dashed border-border p-12 text-center"><Bot className="mx-auto size-9 text-muted-foreground/35" /><h3 className="mt-4 text-sm font-medium">{view === "embedded" ? "还没有内置 QQ 账号" : "还没有 QQ 账号"}</h3><p className="mt-1 text-xs text-muted-foreground">{view === "embedded" ? "选择下方版本安装后即可创建账号" : "选择接入方式并创建第一个连接"}</p><Button className="mt-4" size="sm" onClick={openAdd}><Plus className="size-3.5" />{view === "embedded" ? "添加内置 QQ" : "添加接入"}</Button></div>}
 
-          {!loading && view === "embedded" && (windows ? (
-            <Card><CardHeader className="flex-row flex-wrap items-start justify-between gap-3"><div className="min-w-0"><CardTitle>Windows QQ</CardTitle><CardDescription className="break-all">{qqStatus.qq_executable || "安装并登录系统 QQ 后，可从添加接入中选择进程连接"}</CardDescription></div><Badge className="shrink-0" variant={qqStatus.installed ? "success" : "secondary"}>{qqStatus.installed ? "已检测到" : "未检测到"}</Badge></CardHeader><CardContent><Button variant="outline" onClick={() => window.open(String(qqStatus.official_download_url || "https://im.qq.com/index/#/"), "_blank", "noopener,noreferrer")}><ExternalLink className="size-3.5" />前往 QQ 官网</Button></CardContent></Card>
-          ) : (
-            <Card><CardHeader><CardTitle>内置 QQ 运行时</CardTitle><CardDescription>下载或安装框架管理的 Linux QQ 版本</CardDescription></CardHeader><CardContent className="space-y-2">{compatible.length ? compatible.map((item) => { const job = qqJobs[String(item.key)]; const showJob = job && job.state !== "completed"; return <div key={item.key} className="flex flex-col gap-3 rounded-lg border border-border/70 p-3 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between"><div className="min-w-0"><div className="flex flex-wrap items-center gap-2 text-sm font-medium">{item.label} {item.version}{item.recommended && <Badge>推荐</Badge>}{item.installed && <Badge variant="success">已安装</Badge>}</div><p className="mt-1 break-words text-xs text-muted-foreground">{item.platform} {item.arch} · {item.size}</p></div>{showJob && <div className="w-full min-w-0 basis-full text-xs" role="status"><div className={`flex flex-wrap items-center justify-between gap-2 ${job.state === "failed" ? "text-destructive" : job.state === "manual" ? "text-amber-700" : "text-muted-foreground"}`}><span className="break-words">{job.message || "正在处理 QQ"}</span>{job.state === "running" && !job.indeterminate && <span className="shrink-0 tabular-nums">{Math.round(Number(job.percent || 0))}%</span>}</div>{job.state === "running" && !job.indeterminate && <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-muted"><div className="h-full bg-primary transition-[width]" style={{ width: `${Math.max(0, Math.min(100, Number(job.percent || 0)))}%` }} /></div>}{job.state === "failed" && job.detail && <p className="mt-1 break-words text-destructive">{job.detail}</p>}{job.state === "manual" && job.manual_command && <code className="mt-1 block break-all text-[11px] text-muted-foreground">{job.manual_command}</code>}</div>}<div className="flex flex-wrap gap-2"><Button size="sm" variant="outline" disabled={busy.startsWith("qq:")} onClick={() => void qqAction("download", item.key)}><Download className="size-3.5" />下载</Button><Button size="sm" disabled={busy.startsWith("qq:")} onClick={() => void qqAction("install", item.key)}><PackageCheck className="size-3.5" />安装</Button>{item.downloaded && <Button size="sm" variant="outline" disabled={busy.startsWith("qq:")} onClick={() => void qqAction("cleanup", item.key)}>清理缓存</Button>}</div></div>; }) : <p className="text-sm text-muted-foreground">当前平台没有可用的 QQ 安装包。</p>}</CardContent></Card>
-          ))}
+          {!loading && view === "embedded" && (
+            <Card>
+              <CardHeader>
+                <CardTitle>内置 QQ 运行时</CardTitle>
+                <CardDescription>安装到框架数据目录，每个账号使用独立会话。更换版本前请先停止关联账号。</CardDescription>
+                {qqStatus.qq_executable && <p className="break-all text-xs text-muted-foreground">当前客户端 {qqStatus.installed_version} · {qqStatus.qq_executable}</p>}
+                {qqStatus.runtime_warning && <p className="text-xs text-amber-600">{qqStatus.runtime_warning}</p>}
+                {windows && qqStatus.desktop_latest?.url && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button size="sm" variant="outline" onClick={() => window.open(qqStatus.desktop_latest.url, "_blank", "noopener,noreferrer")}>
+                      <ExternalLink className="size-3.5" />下载桌面 QQ {qqStatus.desktop_latest.version}
+                    </Button>
+                    <span className="text-xs text-muted-foreground">桌面最新版尚未通过内置兼容性验证，内置账号请安装下方版本。</span>
+                  </div>
+                )}
+              </CardHeader>
+              <CardContent className="space-y-2">{compatible.length ? compatible.map((item) => { const job = qqJobs[String(item.key)]; const showJob = job && job.state !== "completed"; return <div key={item.key} className="flex flex-col gap-3 rounded-lg border border-border/70 p-3 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between"><div className="min-w-0"><div className="flex flex-wrap items-center gap-2 text-sm font-medium">{item.label} {item.version}{item.recommended && <Badge>推荐</Badge>}{item.installed && <Badge variant="success">已安装</Badge>}</div><p className="mt-1 break-words text-xs text-muted-foreground">{item.platform} {item.arch} · {item.size}</p></div>{showJob && <div className="w-full min-w-0 basis-full text-xs" role="status"><div className={`flex flex-wrap items-center justify-between gap-2 ${job.state === "failed" ? "text-destructive" : job.state === "manual" ? "text-amber-700" : "text-muted-foreground"}`}><span className="break-words">{job.message || "正在处理 QQ"}</span>{job.state === "running" && !job.indeterminate && <span className="shrink-0 tabular-nums">{Math.round(Number(job.percent || 0))}%</span>}</div>{job.state === "running" && !job.indeterminate && <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-muted"><div className="h-full bg-primary transition-[width]" style={{ width: `${Math.max(0, Math.min(100, Number(job.percent || 0)))}%` }} /></div>}{job.state === "failed" && job.detail && <p className="mt-1 break-words text-destructive">{job.detail}</p>}{job.state === "manual" && job.manual_command && <code className="mt-1 block break-all text-[11px] text-muted-foreground">{job.manual_command}</code>}</div>}<div className="flex flex-wrap gap-2"><Button size="sm" variant="outline" disabled={busy.startsWith("qq:")} onClick={() => void qqAction("download", item.key)}><Download className="size-3.5" />下载</Button><Button size="sm" disabled={Boolean(item.installed) || busy.startsWith("qq:")} onClick={() => void qqAction("install", item.key)}><PackageCheck className="size-3.5" />{item.installed ? "已安装" : item.installed_version ? "安装此版本" : "安装"}</Button>{item.downloaded && <Button size="sm" variant="outline" disabled={busy.startsWith("qq:")} onClick={() => void qqAction("cleanup", item.key)}>清理缓存</Button>}</div></div>; }) : <p className="text-sm text-muted-foreground">当前平台没有可用的 QQ 安装包。</p>}</CardContent></Card>
+          )}
         </>
       )}
 
@@ -439,12 +476,15 @@ export function AccessCenterPage() {
         <DialogContent>
           <div className="pr-8">
             <DialogTitle>{addStep === "choose" ? "选择接入方式" : addStep === "qq" ? "注入 QQ 进程" : windows ? "添加内置 HookQQ" : "添加内置 QQ"}</DialogTitle>
-            <DialogDescription className="mt-1">{addStep === "choose" ? windows ? "选择注入现有 QQ、内置 HookQQ 或已有 OneBot 实现。" : "选择内置 QQ 或已有 OneBot 实现。" : addStep === "qq" ? "选择一个已经运行的 QQ 主进程，框架不会检查 QQ 版本，也不会启动或重启 QQ。" : windows ? "由框架复制并启动隔离的 QQ，只有 HookQQ 模式会校验 QQ 版本。" : "创建后启动 QQ，并通过扫码或快捷登录接入。"}</DialogDescription>
+            <DialogDescription className="mt-1">{addStep === "choose" ? "可连接已有服务或使用本机客户端。" : addStep === "qq" ? "选择一个已经运行的 QQ 主进程，框架不会检查 QQ 版本，也不会启动或重启 QQ。" : windows ? "由框架复制并启动隔离的 QQ，只有 HookQQ 模式会校验 QQ 版本。" : "创建后启动 QQ，并通过扫码或快捷登录接入。"}</DialogDescription>
           </div>
           {addStep === "choose" ? (
-            <div className="mt-6 space-y-3">{windows ? <><AccessMethod icon={MonitorSmartphone} title="注入 QQ" detail="选择本机已运行的 QQ 进程；不校验 QQ 版本" onClick={() => setAddStep("qq")} /><AccessMethod icon={Bot} title="内置 HookQQ" detail="由框架启动隔离 QQ；启动时校验兼容版本" onClick={() => setAddStep("hookqq")} /></> : <AccessMethod icon={Bot} title="内置 QQ" detail="由框架启动 Linux QQ，通过扫码登录并保存账号会话" onClick={() => setAddStep("hookqq")} />}</div>
+            <div className="mt-6 space-y-3">
+              <AccessMethod icon={Network} title="OneBot v11" detail="连接已有的 OneBot 服务" onClick={chooseOneBot} />
+              <AccessMethod icon={Monitor} title="QLinux 协议端" detail="使用 Lagrange 管理 Linux 协议账号" onClick={() => { setAddOpen(false); setView("qlinux"); }} />
+              {windows ? <><AccessMethod icon={MonitorSmartphone} title="注入 QQ" detail="选择本机正在运行的 QQ 进程" onClick={() => setAddStep("qq")} /><AccessMethod icon={Bot} title="内置 HookQQ" detail="由框架启动使用独立会话的 QQ" onClick={() => setAddStep("hookqq")} /></> : <AccessMethod icon={Bot} title="内置 QQ" detail="由框架启动 Linux QQ，通过扫码登录并保存账号会话" onClick={() => setAddStep("hookqq")} />}</div>
           ) : addStep === "qq" ? (
-            <div className="mt-6 space-y-3"><div className="flex items-center justify-between"><p className="text-xs text-muted-foreground">检测到 {externalProcesses.length} 个 QQ 主进程</p><Button size="sm" variant="outline" onClick={() => void load()}><RefreshCw className="size-3.5" />刷新</Button></div>{externalProcesses.length ? externalProcesses.map((process) => <div key={process.id || process.pid} className="flex flex-col gap-3 rounded-lg border border-border/70 p-4 sm:flex-row sm:items-center sm:justify-between"><div className="min-w-0"><div className="flex flex-wrap items-center gap-2"><span className="text-sm font-medium">{process.name || process.process_name || "QQ"}</span><Badge variant={process.status === "online" ? "success" : process.injected ? "warning" : "secondary"}>{process.status === "online" ? "已连接" : process.injected ? "已注入" : "可注入"}</Badge></div><p className="mt-1 text-xs text-muted-foreground">PID {process.pid}{process.uin ? ` · QQ ${process.uin}` : ""}{process.memory_rss_mb ? ` · ${process.memory_rss_mb} MB` : ""}</p>{process.path && <p className="mt-1 truncate text-xs text-muted-foreground" title={String(process.path)}>{process.path}</p>}{process.error && <p className="mt-2 text-xs text-amber-600">{process.error}</p>}</div><Button size="sm" disabled={process.status === "online" || (!process.can_load && !process.can_attach) || busy === `inject:${process.pid}`} onClick={() => void injectProcess(process)}>{busy === `inject:${process.pid}` ? <Loader2 className="size-3.5 animate-spin" /> : <MonitorSmartphone className="size-3.5" />}{process.status === "online" ? "已连接" : process.injected ? "继续连接" : "QQ 注入"}</Button></div>) : <div className="panel-empty rounded-lg border border-dashed border-border p-10 text-center"><MonitorSmartphone className="mx-auto size-8 text-muted-foreground/35" /><p className="mt-3 text-sm text-muted-foreground">未检测到 QQ 主进程，请先安装、启动并登录 QQ。</p></div>}<Button variant="ghost" size="sm" onClick={() => setAddStep("choose")}>返回接入方式</Button></div>
+            <div className="mt-6 space-y-3"><div className="flex items-center justify-between"><p className="text-xs text-muted-foreground">检测到 {externalProcesses.length} 个 QQ 主进程</p><Button size="sm" variant="outline" onClick={() => void load()}><RefreshCw className="size-3.5" />刷新</Button></div>{externalProcesses.length ? externalProcesses.map((process) => <div key={process.id || process.pid} className="flex flex-col gap-3 rounded-lg border border-border/70 p-4 sm:flex-row sm:items-center sm:justify-between"><div className="min-w-0"><div className="flex flex-wrap items-center gap-2"><span className="text-sm font-medium">{process.name || process.process_name || "QQ"}</span><Badge variant={process.status === "online" ? "success" : process.injected ? "warning" : "secondary"}>{process.status === "online" ? "已登录" : process.hooked ? "等待登录" : process.injected ? "已注入" : "可注入"}</Badge></div><p className="mt-1 text-xs text-muted-foreground">PID {process.pid}{process.uin ? ` · QQ ${process.uin}` : ""}{process.memory_rss_mb ? ` · ${process.memory_rss_mb} MB` : ""}</p>{process.path && <p className="mt-1 truncate text-xs text-muted-foreground" title={String(process.path)}>{process.path}</p>}{process.error && <p className="mt-2 text-xs text-amber-600">{process.error}</p>}</div><Button size="sm" disabled={process.hooked || (!process.can_load && !process.can_attach) || busy === `inject:${process.pid}`} onClick={() => void injectProcess(process)}>{busy === `inject:${process.pid}` ? <Loader2 className="size-3.5 animate-spin" /> : <MonitorSmartphone className="size-3.5" />}{process.status === "online" ? "已登录" : process.hooked ? "等待登录" : process.injected ? "继续连接" : "QQ 注入"}</Button></div>) : <div className="panel-empty rounded-lg border border-dashed border-border p-10 text-center"><MonitorSmartphone className="mx-auto size-8 text-muted-foreground/35" /><p className="mt-3 text-sm text-muted-foreground">未检测到 QQ 主进程，请先安装、启动并登录 QQ。</p></div>}<Button variant="ghost" size="sm" onClick={() => setAddStep("choose")}>返回接入方式</Button></div>
           ) : (
             <EmbeddedAccountForm form={form} compatible={compatible} busy={busy} windows={windows} onChange={(field, value) => setForm((current) => ({ ...current, [field]: value }))} onSubmit={() => void createEmbedded()} onCancel={() => setAddStep("choose")} />
           )}

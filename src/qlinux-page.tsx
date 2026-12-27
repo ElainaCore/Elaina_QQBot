@@ -25,6 +25,9 @@ import { cn } from "@/lib/utils";
 type Icon = ComponentType<{ className?: string }>;
 
 const STATUS_LABELS: Record<string, string> = {
+  created: "已创建",
+  connecting: "连接中",
+  stopped: "已停止",
   online: "在线",
   offline: "离线",
   reconnecting: "自动重连中",
@@ -58,6 +61,9 @@ export function QLinuxPage() {
   const toast = useToast();
   const dialog = useAppDialog();
   const [accounts, setAccounts] = useState<ApiData[]>([]);
+  const [sign, setSign] = useState<ApiData>({});
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [server, setServer] = useState("");
   const [runnerVersion, setRunnerVersion] = useState("");
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
@@ -73,8 +79,14 @@ export function QLinuxPage() {
     setLoadError("");
     try {
       const data = await api<ApiData>("/api/qlinux/accounts");
-      setAccounts(Array.isArray(data.accounts) ? data.accounts : []);
-      setRunnerVersion(String(data.version || ""));
+      const nextAccounts = Array.isArray(data.accounts) ? data.accounts : [];
+      setAccounts(nextAccounts);
+      if (!silent) {
+        const waiting = nextAccounts.find((item: ApiData) => item.status === "waiting_scan");
+        if (waiting) setQr({ bot_id: String(waiting.bot_id), png_base64: "", url: "" });
+      }
+      setSign(data.sign || {});
+      setRunnerVersion(String(data.version || "").replace(/^v/, ""));
     } catch (error) {
       setLoadError(errorMessage(error, "QLinux 渠道未启用或加载失败"));
     } finally {
@@ -88,19 +100,43 @@ export function QLinuxPage() {
     return () => window.clearInterval(timer);
   }, [load]);
 
-  const refreshQr = useCallback(async (botId: string) => {
+  const qrId = qr?.bot_id;
+  useEffect(() => {
+    if (!qrId) return;
+    let cancelled = false;
+    let timer: number;
+    const refresh = async () => {
+      try {
+        const data = await api<ApiData>(`/api/qlinux/qr?bot_id=${encodeURIComponent(qrId)}`);
+        if (cancelled) return;
+        if (["online", "stopped", "offline", "login_failed", "qr_canceled", "qr_expired", "captcha", "sms", "new_device"].includes(data.status)) {
+          setQr(null);
+          await load(true);
+          return;
+        }
+        setQr({ bot_id: qrId, png_base64: String(data.png_base64 || ""), url: String(data.url || ""), state: data.status });
+        timer = window.setTimeout(refresh, data.png_base64 ? 3000 : 1200);
+      } catch (error) {
+        if (cancelled) return;
+        setQr(null);
+        toast(errorMessage(error, "二维码获取失败"), { variant: "error" });
+      }
+    };
+    void refresh();
+    return () => { cancelled = true; window.clearTimeout(timer); };
+  }, [qrId, load, toast]);
+
+  const checkSign = async () => {
+    setBusy("health");
     try {
-      const data = await api<ApiData>(`/api/qlinux/qr?bot_id=${encodeURIComponent(botId)}`);
-      setQr({
-        bot_id: botId,
-        png_base64: String(data.png_base64 || ""),
-        url: String(data.url || ""),
-        state: data.status ? String(data.status) : undefined,
-      });
-    } catch {
-      setQr(null);
+      const data = await api<ApiData>("/api/qlinux/sign/health", { method: "POST", body: "{}" });
+      setSign(data.sign || {});
+    } catch (error) {
+      toast(errorMessage(error, "健康检查失败"), { variant: "error" });
+    } finally {
+      setBusy("");
     }
-  }, []);
+  };
 
   const action = async (path: string, body: ApiData, doneMessage: string) => {
     try {
@@ -110,6 +146,25 @@ export function QLinuxPage() {
     } catch (error) {
       toast(errorMessage(error, "操作失败"), { variant: "error" });
       return null;
+    }
+  };
+
+  const saveServer = async () => {
+    if (!server.trim()) return;
+    setBusy("save-sign");
+    try {
+      await api("/api/config/visual", {
+        method: "POST",
+        body: JSON.stringify({ patch: { "qlinux.sign_server": server.trim() } }),
+      });
+      setServer("");
+      setSettingsOpen(false);
+      toast("签名服务已保存，下一次协议端请求将应用新配置");
+      await checkSign();
+    } catch (error) {
+      toast(errorMessage(error, "保存签名配置失败"), { variant: "error" });
+    } finally {
+      setBusy("");
     }
   };
 
@@ -133,12 +188,6 @@ export function QLinuxPage() {
     setBusy("");
     if (result) {
       setQr({ bot_id: botId, png_base64: "", url: "" });
-      for (let i = 0; i < 8; i += 1) {
-        await new Promise((resolve) => window.setTimeout(resolve, 800));
-        await refreshQr(botId);
-        const cached = await api<ApiData>(`/api/qlinux/qr?bot_id=${encodeURIComponent(botId)}`).catch(() => null);
-        if (cached?.png_base64) break;
-      }
       await load(true);
     }
   };
@@ -163,6 +212,7 @@ export function QLinuxPage() {
 
   const stopAccount = async (botId: string) => {
     setBusy(`stop:${botId}`);
+    if (qr?.bot_id === botId) setQr(null);
     await action("/api/qlinux/stop", { bot_id: botId }, "账号已下线");
     setBusy("");
     await load(true);
@@ -202,6 +252,30 @@ export function QLinuxPage() {
           </Button>
         </div>
       </div>
+
+      {!loadError && sign.expected_build && (
+        <Card><CardContent className="flex flex-wrap items-center justify-between gap-3 p-4">
+          <div className="min-w-0 space-y-1">
+            <div className="flex flex-wrap items-center gap-2 text-sm font-medium">
+              签名服务
+              <Badge variant={sign.healthy === true ? "success" : sign.healthy === false ? "destructive" : "secondary"}>
+                {sign.healthy === true ? "健康检查通过" : sign.healthy === false ? "检查失败" : "状态未知"}
+              </Badge>
+            </div>
+            <p className="text-xs text-muted-foreground">Linux 协议构建 {sign.expected_build}{sign.version && <> · 服务版本 {sign.version}</>}。健康检查不验证实际签名或登录。</p>
+            {sign.environment_override && <p className="text-xs text-muted-foreground">正在使用环境变量 ELAINAQQ_SIGN_SERVER 指定的地址。</p>}
+            {sign.restart_pending && <p className="text-xs text-amber-600">检查针对新配置，运行中的协议端将在下次请求时重新启动。</p>}
+            {sign.error && <p className="text-xs text-amber-600">{sign.error}</p>}
+            {sign.last_request_error && <p className="text-xs text-destructive">{sign.last_request_error}</p>}
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {!sign.environment_override && <Button size="sm" variant="outline" disabled={Boolean(busy)} onClick={() => setSettingsOpen(true)}>更换服务</Button>}
+            <Button size="sm" variant="outline" disabled={Boolean(busy)} onClick={() => void checkSign()}>
+            <RefreshCw className={cn("size-3.5", busy === "health" && "animate-spin")} />检查服务
+            </Button>
+          </div>
+        </CardContent></Card>
+      )}
 
       {loadError && (
         <div className="rounded-lg border border-destructive/30 bg-destructive/5 px-4 py-3 text-sm text-destructive">
@@ -261,10 +335,10 @@ export function QLinuxPage() {
                         <p className="text-sm font-medium">扫码登录</p>
                         <p className="mt-1 text-xs text-muted-foreground">手机 QQ 扫码并确认，约 2 分钟有效</p>
                         <div className="mt-2 flex gap-2">
-                          <Button size="sm" variant="outline" disabled={busy === `qr:${botId}`} onClick={() => void startQrLogin(botId)}>
+                          <Button size="sm" variant="outline" disabled={status === "online" || busy === `qr:${botId}`} onClick={() => void startQrLogin(botId)}>
                             <RefreshCw className="size-3" />刷新二维码
                           </Button>
-                          {qr.url && (
+                          {/^https?:\/\//i.test(qr.url) && (
                             <a
                               className="inline-flex items-center text-xs text-primary hover:underline"
                               href={qr.url}
@@ -280,13 +354,13 @@ export function QLinuxPage() {
                   ) : null}
 
                   <div className="mt-4 flex flex-wrap gap-2">
-                    <Button size="sm" disabled={busy === `qr:${botId}`} onClick={() => void startQrLogin(botId)}>
+                    <Button size="sm" disabled={status === "online" || busy === `qr:${botId}`} onClick={() => void startQrLogin(botId)}>
                       <QrCode className="size-3.5" />扫码登录
                     </Button>
                     <Button
                       size="sm"
                       variant="outline"
-                      disabled={status === "online" || busy === `stop:${botId}`}
+                      disabled={["stopped", "offline"].includes(status) || busy === `stop:${botId}`}
                       onClick={() => void stopAccount(botId)}
                     >
                       <Square className="size-3.5" />下线
@@ -317,6 +391,23 @@ export function QLinuxPage() {
         </div>
       ) : null}
 
+      <Dialog open={settingsOpen} onOpenChange={(open) => { setSettingsOpen(open); if (!open) setServer(""); }}>
+        <DialogContent className="max-w-md">
+          <DialogTitle>更换签名服务</DialogTitle>
+          <DialogDescription>
+            服务会接收协议请求数据。仅使用可信且获授权的服务。更换服务时，所有 QLinux 账号会在下一次协议端请求时重新连接。
+          </DialogDescription>
+          <label className="space-y-2 text-sm">
+            <span>新服务地址</span>
+            <Input type="password" autoComplete="off" placeholder="https://example.com" value={server} onChange={(event) => setServer(event.target.value)} />
+          </label>
+          <div className="flex justify-end gap-2">
+            <Button size="sm" variant="outline" onClick={() => { setSettingsOpen(false); setServer(""); }}>取消</Button>
+            <Button size="sm" disabled={!server.trim() || Boolean(busy)} onClick={() => void saveServer()}>保存并检查</Button>
+          </div>
+        </DialogContent>
+      </Dialog>
+
       <Dialog open={addOpen} onOpenChange={setAddOpen}>
         <DialogContent className="max-w-md">
           <DialogTitle className="text-base font-semibold">添加 QLinux 账号</DialogTitle>
@@ -341,11 +432,11 @@ export function QLinuxPage() {
         </DialogContent>
       </Dialog>
 
-      <Dialog open={pwOpen} onOpenChange={setPwOpen}>
+      <Dialog open={pwOpen} onOpenChange={(open) => { setPwOpen(open); if (!open) setPwForm({ bot_id: "", uin: "", password: "" }); }}>
         <DialogContent className="max-w-md">
           <DialogTitle className="text-base font-semibold">账密登录</DialogTitle>
           <DialogDescription className="text-xs text-muted-foreground">
-            需要先创建账号 ID；触发滑块/短信验证时回到该账号卡片按提示提交
+            请先创建账号并停止扫码流程。如需额外验证，请按官方 QQ 提示完成验证。
           </DialogDescription>
           <div className="space-y-3">
             <Input
