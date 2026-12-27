@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import re
 from collections import OrderedDict
 from collections.abc import Callable
 from typing import Any
@@ -28,6 +29,32 @@ _MESSAGE_LABELS = {
     'node': '合并转发',
 }
 _SEND_ACTIONS = {'send_msg', 'send_group_msg', 'send_private_msg'}
+
+
+def _markdown_text(segment: dict) -> str:
+    value = segment.get('data') or segment
+    for _ in range(5):
+        if isinstance(value, dict):
+            value = value.get('content') or value.get('text') or value.get('markdown') or value.get('data')
+        elif isinstance(value, str) and value.lstrip().startswith('{'):
+            try:
+                decoded = json.loads(value)
+            except (ValueError, RecursionError):
+                break
+            if not isinstance(decoded, dict) or not any(key in decoded for key in ('content', 'text', 'markdown')):
+                break
+            value = decoded
+        else:
+            break
+    return value if isinstance(value, str) else ''
+
+
+def markdown_preview(segment: dict) -> str:
+    """会话列表和日志只展示首行摘要，正文由面板从原始消息段渲染。"""
+    first = _markdown_text(segment).strip().splitlines()[:1]
+    title = re.sub(r'^#{1,6}\s+', '', first[0]).strip() if first else ''
+    title = title.replace('**', '').replace('__', '').strip(' `>')
+    return '[Markdown] ' + title[:90] if title else '[Markdown]'
 
 
 def format_message_content(message: Any) -> str:
@@ -55,11 +82,38 @@ def format_message_content(message: Any) -> str:
             parts.append(str(data.get('text') or '').strip())
         elif segment_type == 'at':
             parts.append(f'@{data.get("qq", "")}')
+        elif segment_type == 'markdown':
+            parts.append(markdown_preview(segment))
         elif segment_type in _MESSAGE_LABELS:
             parts.append(f'[{_MESSAGE_LABELS[segment_type]}]')
         elif segment_type:
             parts.append(f'[{segment_type}]')
     return ''.join(parts) or '[空消息]'
+
+
+def _sent_markdown_payload(message: Any) -> str:
+    """发送回执不含正文。仅保留渲染 Markdown 混排需要的字段，避免记录附件内容。"""
+    segments = message if isinstance(message, (list, tuple)) else [message]
+    if not any(isinstance(item, dict) and item.get('type') == 'markdown' for item in segments):
+        return ''
+    fields = {
+        'text': ('text',),
+        'at': ('qq', 'name', 'target', 'user_id'),
+        'reply': ('id',),
+    }
+    display = []
+    for item in segments:
+        if not isinstance(item, dict):
+            continue
+        kind = str(item.get('type') or '')
+        data = item.get('data')
+        if not isinstance(data, dict):
+            data = {}
+        values = {key: data[key] for key in fields.get(kind, ()) if isinstance(data.get(key), (str, int))}
+        if kind == 'markdown':
+            values = {'content': _markdown_text(item)}
+        display.append({'type': kind, 'data': values})
+    return json.dumps({'message': display}, ensure_ascii=False)
 
 
 def is_channel_message(event: MessageEvent) -> bool:
@@ -138,6 +192,7 @@ class EventLogRecorder:
             message_id = ''
         if not self._remember_message(bot_qq, message_type, target_id, message_id):
             return True
+        raw_message = _sent_markdown_payload(params.get('message'))
 
         group_id = target_id if message_type == 'group' else ''
         user_id = '' if message_type == 'group' else target_id
@@ -166,7 +221,7 @@ class EventLogRecorder:
                 'sender_qq': bot_qq,
                 'bot_qq': bot_qq,
                 'direction': 'send',
-                'raw_message': '',
+                'raw_message': raw_message,
             },
         )
         await self._storage.add(
@@ -179,7 +234,7 @@ class EventLogRecorder:
                 'group_id': group_id,
                 'message_id': message_id,
                 'message_type': message_type,
-                'raw_data': '',
+                'raw_data': raw_message,
                 'extra': 'send',
             },
             bot_qq=bot_qq,

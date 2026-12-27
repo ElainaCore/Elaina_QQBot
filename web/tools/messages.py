@@ -6,13 +6,14 @@ import json
 import os
 import re
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from aiohttp import web
 from aiohttp.multipart import BodyPartReader
 
 from core.foundation.json_utils import loads_async
+from core.services.event_log import markdown_preview
 from core.services.files import read_json, write_json
 from web.protocol import api_response, json_body
 from web.tools import _common
@@ -236,11 +237,53 @@ def _segment_content(message) -> str:
         data = _as_dict(segment.get('data'))
         if kind == 'text':
             parts.append(str(data.get('text') or ''))
+        elif kind == 'markdown':
+            parts.append(markdown_preview(segment))
         elif kind == 'at':
             parts.append('@' + str(data.get('name') or data.get('qq') or ''))
         elif kind != 'reply':
             parts.append(labels.get(kind, f'[{kind}]' if kind else ''))
     return ''.join(parts).strip()
+
+
+# Use the timestamp index and return only counts, never load full event bodies for the dashboard.
+_ACTIVITY_SQL = """
+    SELECT (strftime('%s', timestamp) - strftime('%s', ?)) / 3600 AS bucket,
+           COUNT(*) AS total,
+           SUM(CASE WHEN extra = 'send' THEN 1
+                    WHEN json_valid(extra) THEN CASE WHEN json_extract(extra, '$.direction') = 'send' THEN 1 ELSE 0 END
+                    ELSE 0 END) AS sent
+      FROM log
+     WHERE timestamp >= ? AND timestamp < ?
+     GROUP BY bucket
+"""
+
+
+async def handle_message_activity(request: web.Request):
+    """面板按账号汇总最近 24 个小时的收发量，时间与消息日志使用同一时区。"""
+    end = datetime.now().replace(microsecond=0) + timedelta(seconds=1)
+    start = end - timedelta(hours=24)
+    since = start.isoformat(' ')
+    params = (since, since, end.isoformat(' '))
+    accounts = {_common.resolve_bot_qq(str(bot)) for bot in _common.bot_ids() if bot}
+    manager = getattr(_common.get_app(), 'embedded_qq', None)
+    for bot in await _common.embedded_bots(manager):
+        qq = str(bot.get('qq') or bot.get('uin') or bot.get('bot_qq') or '')
+        if qq.isdigit():
+            accounts.add(_common.resolve_bot_qq(qq))
+
+    async def counts(qq: str) -> dict:
+        received, sent = [0] * 24, [0] * 24
+        for row in await _common.query_log('message', _ACTIVITY_SQL, params, bot_qq=qq):
+            index = row['bucket']
+            if isinstance(index, int) and 0 <= index < 24:
+                sent[index] = row['sent']
+                received[index] = row['total'] - row['sent']
+        return {'bot_qq': qq, 'received': received, 'sent': sent}
+
+    data = await asyncio.gather(*(counts(qq) for qq in sorted(accounts) if qq))
+    hours = [(start + timedelta(hours=i)).strftime('%H:%M') for i in range(25)]
+    return api_response({'success': True, 'hours': hours, 'accounts': data})
 
 
 async def _fetch_directory(api, chat_type: str, bot_qq: str) -> dict[str, dict]:
@@ -344,6 +387,9 @@ def _parse_stats(rows, chat_type):
             raw = json.loads(row.get('raw_data') or '{}')
         if _is_channel_payload(raw):
             continue
+        if isinstance(raw, dict) and '[markdown]' in str(row.get('last_content') or '').lower():
+            row = dict(row)
+            row['last_content'] = _segment_content(raw.get('message')) or row['last_content']
         if chat_type == 'group':
             row = dict(row)
             row['group_name'] = _display_text(

@@ -121,6 +121,7 @@ def get_routes() -> list:
         web.get('/api/onebot/connections', _(onebot_conn.handle_get_connections)),
         web.post('/api/onebot/connections', _(onebot_conn.handle_save_connections)),
         # ── 消息 ──
+        web.get('/api/message/activity', _(messages.handle_message_activity)),
         web.post('/api/message/chats', _(messages.handle_get_chats)),
         web.post('/api/message/history', _(messages.handle_get_chat_history)),
         web.post('/api/message/send', _(messages.handle_send_message)),
