@@ -19,8 +19,17 @@
 
 ## 验证
 
+回归测试保存在本仓库的 [ci 分支](https://github.com/ElainaCore/Elaina_QQBot/tree/ci)。首次使用时，在框架根目录检出测试工作树。
+
 ```bash
-python -m unittest discover -s tests -q
-python -m compileall -q core modules plugins web tests
-python -m ruff check .
+git fetch origin ci
+git worktree add .fetch/ci ci
+```
+
+已有测试工作树时，使用 `git -C .fetch/ci pull --ff-only` 更新。以下命令在框架根目录执行，测试使用当前工作区的代码。
+
+```bash
+python -m unittest discover -s .fetch/ci/tests -q
+python -m compileall -q core web main.py .fetch/ci/tests
+python -m ruff check . .fetch/ci/tests
 ```

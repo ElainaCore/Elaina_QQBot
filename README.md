@@ -69,7 +69,6 @@ core/transport    HTTP 与 WebSocket 传输
 web               Web 面板后端与构建产物
 plugins           插件
 modules           模块
-tests             回归测试
 docs              开发参考
 ```
 
@@ -95,7 +94,13 @@ async def say_hello(event, match):
 - [插件开发](docs/PLUGIN_DEVELOPMENT.md)
 - [OneBot API](docs/ONEBOT_API.md)
 
-Web 前端源码位于 [Elaina_QQBot_web](https://github.com/ElainaCore/Elaina_QQBot_web)，插件市场索引位于 [Elaina-plugins](https://github.com/ElainaCore/Elaina-plugins)。
+框架和面板在同一个仓库维护。
+
+- [main](https://github.com/ElainaCore/Elaina_QQBot/tree/main) 包含框架、面板后端和已构建的 `web/dist/`，使用面板无需另行构建。
+- [web](https://github.com/ElainaCore/Elaina_QQBot/tree/web) 包含前端源码、依赖锁文件和构建说明。
+- [ci](https://github.com/ElainaCore/Elaina_QQBot/tree/ci) 包含 `tests/` 回归测试。运行方法见[开发文档](docs/README.md#验证)。
+
+插件市场索引位于 [Elaina-plugins](https://github.com/ElainaCore/Elaina-plugins)。
 
 ## 安全
 
