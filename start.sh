@@ -6,7 +6,7 @@ PYTHON_VERSION='3.13'
 DEFAULT_PYTHON_INSTALL_MIRROR='https://registry.npmmirror.com/-/binary/python-build-standalone'
 PYTHON_INSTALL_MIRROR="${ELAINAQQ_PYTHON_MIRROR:-${ELAINABOT_PYTHON_MIRROR:-$DEFAULT_PYTHON_INSTALL_MIRROR}}"
 PYTHON_INSTALL_MIRROR="${PYTHON_INSTALL_MIRROR%/}"
-PIP_MIRROR='https://pypi.tuna.tsinghua.edu.cn/simple'
+PIP_MIRROR="${ELAINAQQ_PIP_MIRROR:-https://pypi.tuna.tsinghua.edu.cn/simple}"
 OFFICIAL_PIP_SOURCE='https://pypi.org/simple'
 FRAMEWORK_DOWNLOAD_URL='https://github.com/ElainaCore/Elaina_QQBot/archive/main.zip'
 FRAMEWORK_MIRRORS=(
@@ -26,7 +26,7 @@ for argument in "$@"; do
     case "$argument" in
         --setup-only) SETUP_ONLY=1 ;;
         -h|--help)
-            echo '用法：./start.sh [--setup-only]'
+            echo '用法：bash start.sh [--setup-only]'
             exit 0
             ;;
         *)
@@ -81,14 +81,10 @@ python_is_compatible() {
     "$1" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' >/dev/null 2>&1
 }
 
-python_is_preferred() {
-    "$1" -c 'import sys; raise SystemExit(0 if sys.version_info[:2] == (3, 13) else 1)' >/dev/null 2>&1
-}
-
 find_preferred_python() {
     local candidate
-    for candidate in python3.13 python3 python; do
-        if command -v "$candidate" >/dev/null 2>&1 && python_is_preferred "$(command -v "$candidate")"; then
+    for candidate in python3.13 python3 python python3.14 python3.12 python3.11; do
+        if command -v "$candidate" >/dev/null 2>&1 && python_is_compatible "$(command -v "$candidate")"; then
             command -v "$candidate"
             return 0
         fi
@@ -113,7 +109,7 @@ ensure_uv() {
         return
     fi
 
-    ensure_downloader
+    ensure_downloader >&2
     step '正在安装项目专用的 Python 环境引导工具...' >&2
     mkdir -p "$TOOLS_DIR"
     local installer
@@ -132,27 +128,27 @@ ensure_uv() {
 }
 
 backup_invalid_venv() {
-    [[ -e "$VENV_DIR" ]] || return
+    [[ -e "$VENV_DIR" ]] || return 0
     local backup="$ROOT_DIR/.venv.backup-$(date +%Y%m%d-%H%M%S)"
     step "现有虚拟环境无效，正在将其移动到 ${backup##*/}。"
     mv -- "$VENV_DIR" "$backup"
 }
 
 ensure_virtual_environment() {
-    step '[1/5] 正在检查 Python 3.11 或更高版本...'
+    step '[1/6] 正在检查 Python 3.11 或更高版本...'
     if [[ -x "$VENV_PYTHON" ]] && python_is_compatible "$VENV_PYTHON"; then
-        step "[1/5] Python 已就绪：$("$VENV_PYTHON" -c 'import platform; print(platform.python_version())')"
-        step '[2/5] 已有虚拟环境可用：.venv'
+        step "[1/6] Python 已就绪：$("$VENV_PYTHON" -c 'import platform; print(platform.python_version())')"
+        step '[2/6] 已有虚拟环境可用：.venv'
         return
     fi
 
     backup_invalid_venv
     local python_bin=''
-if python_bin="$(find_preferred_python)"; then
-step "[1/5] 已找到 Python 3.13：$("$python_bin" -c 'import platform; print(platform.python_version())')"
-        step '[2/5] 正在创建项目虚拟环境：.venv...'
+    if python_bin="$(find_preferred_python)"; then
+        step "[1/6] 已找到 Python：$("$python_bin" -c 'import platform; print(platform.python_version())')"
+        step '[2/6] 正在创建项目虚拟环境：.venv...'
         if "$python_bin" -m venv "$VENV_DIR" && [[ -x "$VENV_PYTHON" ]]; then
-            step '[2/5] 虚拟环境创建成功。'
+            step '[2/6] 虚拟环境创建成功。'
             return
         fi
         if [[ -e "$VENV_DIR" ]]; then
@@ -163,7 +159,7 @@ step "[1/5] 已找到 Python 3.13：$("$python_bin" -c 'import platform; print(p
 
     local uv_bin
     uv_bin="$(ensure_uv)"
-    step "[1/5] 正在通过镜像下载项目专用的 Python $PYTHON_VERSION..."
+    step "[1/6] 正在通过镜像下载项目专用的 Python $PYTHON_VERSION..."
     if ! (
         unset UV_NO_PROGRESS
         "$uv_bin" python install --no-bin --no-registry --mirror "$PYTHON_INSTALL_MIRROR" "$PYTHON_VERSION"
@@ -171,10 +167,10 @@ step "[1/5] 已找到 Python 3.13：$("$python_bin" -c 'import platform; print(p
         step 'Python 镜像下载失败，正在切换到官方源...'
         ( unset UV_NO_PROGRESS; "$uv_bin" python install --no-bin --no-registry "$PYTHON_VERSION" ) || fail "Python $PYTHON_VERSION 下载失败，镜像源和官方源均不可用。"
     fi
-    step '[2/5] 正在创建项目虚拟环境：.venv...'
+    step '[2/6] 正在创建项目虚拟环境：.venv...'
     "$uv_bin" venv --python "$PYTHON_VERSION" --managed-python --no-python-downloads "$VENV_DIR"
     [[ -x "$VENV_PYTHON" ]] || fail '虚拟环境创建结束，但未找到可用的 Python。'
-    step '[2/5] 虚拟环境创建成功。'
+    step '[2/6] 虚拟环境创建成功。'
 }
 
 framework_is_complete() {
@@ -201,10 +197,10 @@ framework_download_urls() {
     if [[ -n "$custom_mirror" ]]; then
         printf '%s\n' "${custom_mirror%/}/$FRAMEWORK_DOWNLOAD_URL"
     fi
+    printf '%s\n' "$FRAMEWORK_DOWNLOAD_URL"
     for mirror in "${FRAMEWORK_MIRRORS[@]}"; do
         printf '%s\n' "${mirror%/}/$FRAMEWORK_DOWNLOAD_URL"
     done
-    printf '%s\n' "$FRAMEWORK_DOWNLOAD_URL"
 }
 
 restore_framework_from_archive() {
@@ -367,7 +363,7 @@ core_dependencies_work() {
 }
 
 pip_install() {
-    step '正在优先使用清华 PyPI 镜像安装依赖...'
+    step '正在使用配置的 PyPI 源安装依赖...'
     if "$VENV_PYTHON" -m pip install --disable-pip-version-check --index-url "$PIP_MIRROR" "$@"; then
         return
     fi
@@ -377,10 +373,10 @@ pip_install() {
 }
 
 ensure_dependencies() {
-    step '[3/5] 正在扫描框架、模块和插件的依赖文件...'
+    step '[4/6] 正在扫描框架、模块和插件的依赖文件...'
     collect_requirement_files
     (( ${#REQ_FILES[@]} > 0 )) || fail '未找到任何依赖文件。'
-    step "[3/5] 已找到 ${#REQ_FILES[@]} 个依赖文件。"
+    step "[4/6] 已找到 ${#REQ_FILES[@]} 个依赖文件。"
 
     local fingerprint saved_fingerprint=''
     fingerprint="$(requirements_fingerprint)"
@@ -388,13 +384,14 @@ ensure_dependencies() {
         saved_fingerprint="$(<"$STAMP_FILE")"
     fi
     if [[ "$saved_fingerprint" == "$fingerprint" ]] && core_dependencies_work; then
-        step '[4/5] 依赖已经安装且为最新状态，无需重复安装。'
+        step '[5/6] 依赖已经安装且为最新状态，无需重复安装。'
         return
     fi
 
-    step "[4/5] 正在根据 ${#REQ_FILES[@]} 个依赖文件安装依赖..."
-    "$VENV_PYTHON" -m ensurepip --upgrade >/dev/null 2>&1 || true
-    pip_install --upgrade pip setuptools wheel
+    step "[5/6] 正在根据 ${#REQ_FILES[@]} 个依赖文件安装依赖..."
+    if ! "$VENV_PYTHON" -m pip --version >/dev/null 2>&1; then
+        "$VENV_PYTHON" -m ensurepip --upgrade || fail '当前 Python 缺少 pip，请安装对应版本的 python3-venv。'
+    fi
 
     local pip_arguments=()
     local requirement
@@ -404,7 +401,7 @@ ensure_dependencies() {
     pip_install "${pip_arguments[@]}"
     core_dependencies_work || fail '依赖安装已经结束，但仍有一个或多个核心包无法导入。'
     printf '%s\n' "$fingerprint" > "$STAMP_FILE"
-    step '[4/5] 依赖安装完成并通过验证。'
+    step '[5/6] 依赖安装完成并通过验证。'
 }
 
 step '正在准备运行环境...'
@@ -413,12 +410,12 @@ ensure_framework
 ensure_dependencies
 
 if (( SETUP_ONLY == 1 )); then
-    step '[5/5] 已选择仅配置环境模式，跳过框架启动。'
+    step '[6/6] 已选择仅配置环境模式，跳过框架启动。'
     step '运行环境配置成功。'
     exit 0
 fi
 
-step '[5/5] 正在启动 ElainaBot 框架...'
+step '[6/6] 正在启动 ElainaBot 框架...'
 step 'Web 管理面板：http://localhost:5201/web/'
 exec "$VENV_PYTHON" "$ROOT_DIR/main.py"
 

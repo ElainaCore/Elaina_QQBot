@@ -2,7 +2,6 @@
 
 import asyncio
 import base64
-import concurrent.futures
 import contextlib
 import hashlib
 import hmac
@@ -16,6 +15,8 @@ from datetime import datetime, timedelta
 from urllib.parse import urlsplit
 
 from aiohttp import web
+
+from core.foundation.tasks import finish_before_cancel, finish_in_thread
 
 _COOKIE_SECRET = ''
 _BAN_DURATION = 43200
@@ -31,15 +32,16 @@ SESSION_COOKIE = _SESSION_COOKIE_PREFIX
 
 valid_sessions: dict = {}
 ip_access_data: dict = {}
-_last_session_cleanup = 0
-_last_ip_cleanup = 0
+_last_session_cleanup = 0.0
+_last_ip_cleanup = 0.0
 _data_dir = ''
 _ip_file = ''
 _session_file = ''
 _secret_file = ''
 _instance_file = ''
 _io_lock = threading.Lock()  # 串行化文件写入, 避免内容交错损坏
-_write_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix='web-auth-io')
+_pending_writes: dict[str, dict] = {}
+_writer: asyncio.Task | None = None
 
 
 def init(base_dir: str):
@@ -191,17 +193,41 @@ def _write_text_sync(path, text):
                 os.remove(temporary)
 
 
-def _write_json(path, data):
-    """在主线程序列化快照，并按提交顺序异步写盘。"""
+def _write_snapshot(path, data):
     try:
         text = json.dumps(data, ensure_ascii=False, indent=2, default=str)
     except Exception:
         return
+    _write_text_sync(path, text)
+
+
+async def _drain_writes():
+    global _writer
+    try:
+        while _pending_writes:
+            path = next(iter(_pending_writes))
+            await finish_in_thread(_write_snapshot, path, _pending_writes.pop(path))
+    finally:
+        _writer = None
+
+
+def _write_json(path, data):
+    """每个文件只保留最新的待写快照，单消费者在线程中序列化并原子落盘。"""
+    global _writer
     try:
         loop = asyncio.get_running_loop()
-        loop.run_in_executor(_write_executor, _write_text_sync, path, text)
     except RuntimeError:
-        _write_text_sync(path, text)
+        _write_snapshot(path, data)
+        return
+    _pending_writes[path] = data
+    if _writer is None or _writer.done():
+        _writer = loop.create_task(_drain_writes(), name='panel-auth-writer')
+
+
+async def flush_writes():
+    """面板关闭前等待最后一次会话及封禁记录持久化。"""
+    if _writer is not None:
+        await finish_before_cancel(_writer)
 
 
 # ==================== 网络地址 ====================
@@ -213,7 +239,8 @@ def _load_ip_data():
 
 
 def _save_ip_data():
-    _write_json(_ip_file, ip_access_data)
+    # 记录采用写时复制，后台序列化时不会看到后续修改。
+    _write_json(_ip_file, ip_access_data.copy())
 
 
 def _peer_ip(request: web.Request) -> str:
@@ -232,7 +259,7 @@ def _trust_forwarded() -> bool:
         return False
 
 
-def _trusted_proxy_networks() -> list[ipaddress._BaseNetwork]:
+def _trusted_proxy_networks() -> list[ipaddress.IPv4Network | ipaddress.IPv6Network]:
     try:
         from core.foundation.config import cfg
         raw = cfg.get('settings', 'web.trusted_proxies', '')
@@ -284,13 +311,13 @@ def record_ip_access(ip, access_type='success'):
             'is_banned': False,
             'ban_time': None,
         }
-    d = ip_access_data[ip]
+    d = ip_access_data[ip].copy()
     d['last_access'] = now_iso
     if access_type == 'fail':
         d['fail_count'] = d.get('fail_count', 0) + 1
-        d.setdefault('fail_times', []).append(now_iso)
         now = datetime.now()
-        d['fail_times'] = [t for t in d['fail_times'] if (now - datetime.fromisoformat(t)).total_seconds() < _FAIL_WINDOW]
+        d['fail_times'] = [t for t in d.get('fail_times', []) if (now - datetime.fromisoformat(t)).total_seconds() < _FAIL_WINDOW]
+        d['fail_times'].append(now_iso)
         if len(d['fail_times']) >= _MAX_FAIL_COUNT:
             d['is_banned'] = True
             d['ban_time'] = now_iso
@@ -299,6 +326,7 @@ def record_ip_access(ip, access_type='success'):
         d['fail_times'] = []
         d['is_banned'] = False
         d['ban_time'] = None
+    ip_access_data[ip] = d
     _save_ip_data()
 
 
@@ -311,9 +339,7 @@ def is_ip_banned(ip) -> bool:
         return True
     try:
         if (datetime.now() - datetime.fromisoformat(ban_time)).total_seconds() >= _BAN_DURATION:
-            d['is_banned'] = False
-            d['ban_time'] = None
-            d['fail_times'] = []
+            ip_access_data[ip] = {**d, 'is_banned': False, 'ban_time': None, 'fail_times': []}
             _save_ip_data()
             return False
         return True
@@ -342,9 +368,7 @@ def cleanup_expired_ip_bans():
         if d.get('is_banned') and d.get('ban_time'):
             try:
                 if (now_dt - datetime.fromisoformat(d['ban_time'])).total_seconds() >= _BAN_DURATION:
-                    d['is_banned'] = False
-                    d['ban_time'] = None
-                    d['fail_times'] = []
+                    ip_access_data[_ip] = {**d, 'is_banned': False, 'ban_time': None, 'fail_times': []}
             except Exception:
                 pass
     # 超限时淘汰最旧的无封禁记录
@@ -384,6 +408,7 @@ def _verify_sig(signed) -> tuple:
 
 def _load_session_data():
     global valid_sessions
+    valid_sessions = {}
     raw = _read_json(_session_file, {})
     now = datetime.now()
     for token, info in raw.items():
@@ -527,8 +552,8 @@ def authorize_request(request: web.Request) -> web.Response | None:
 # ==================== 登录日志查询 ====================
 
 
-def get_login_logs() -> list:
-    raw = _read_json(_ip_file, {})
+def get_login_logs(snapshot=None) -> list:
+    raw = ip_access_data if snapshot is None else snapshot
     logs = []
     for ip, d in raw.items():
         raw_response = {'ip': ip, **d}
@@ -548,21 +573,16 @@ def get_login_logs() -> list:
 
 
 def unban_ip(ip) -> bool:
-    raw = _read_json(_ip_file, {})
-    if ip in raw:
-        raw[ip].update({'is_banned': False, 'ban_time': None, 'fail_times': [], 'fail_count': 0})
-        _write_json(_ip_file, raw)
-        if ip in ip_access_data:
-            ip_access_data[ip].update(raw[ip])
+    if ip in ip_access_data:
+        ip_access_data[ip] = {**ip_access_data[ip], 'is_banned': False, 'ban_time': None, 'fail_times': [], 'fail_count': 0}
+        _save_ip_data()
         return True
     return False
 
 
 def delete_ip_record(ip) -> bool:
-    raw = _read_json(_ip_file, {})
-    if ip in raw:
-        del raw[ip]
-        _write_json(_ip_file, raw)
-        ip_access_data.pop(ip, None)
+    if ip in ip_access_data:
+        del ip_access_data[ip]
+        _save_ip_data()
         return True
     return False

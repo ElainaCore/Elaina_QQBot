@@ -59,7 +59,20 @@ ASSET_FILE = ctx.get_resource_path('assets/panel.html')
 ctx.log.info('插件已加载')
 ```
 
-运行数据写入插件 `data/`，资源路径通过上下文解析，不依赖当前工作目录。
+框架在导入插件前创建 `data/`，两个路径方法只拼接路径。插件入口在工作线程中导入，依赖事件循环的操作放在 `@on_load` 或其他异步回调中。
+
+插件可以在加载时异步读取根目录的 `config.yaml`。首次读取会原子写入默认配置，以后只在返回值中补充缺省项。同步接口 `ctx.ensure_config(defaults)` 保留给工作线程使用。
+
+```python
+from core.plugins import current_plugin, on_load
+
+settings = {}
+
+
+@on_load
+async def load_settings():
+    settings.update(await current_plugin().ensure_config_async({'city': '杭州'}))
+```
 
 ## handler
 
@@ -76,29 +89,33 @@ ctx.log.info('插件已加载')
     cooldown=0,
     block=False,
     fallback=False,
+    timeout=30,
 )
 ```
 
 | 参数 | 含义 |
 | --- | --- |
 | `priority` | 数字越大越先执行 |
-| `owner_only` | 仅主人消息 |
-| `group_only` | 仅群消息 |
-| `private_only` | 仅私聊消息 |
-| `event_types` | 精确订阅事件类型 |
-| `cooldown` | 按插件、账号、会话和用户限流 |
+| `owner_only` | 仅接受主人账号触发的事件 |
+| `group_only` | 仅群事件 |
+| `private_only` | 仅私聊事件 |
+| `event_types` | 单个字符串或事件类型集合，默认只接收 `message` |
+| `cooldown` | 按插件、处理器名、机器人、会话和用户分别计算冷却秒数 |
 | `block` | 命中后停止收集低优先级处理器 |
-| `fallback` | 普通匹配均失败后执行 |
+| `fallback` | 为真时，原文和斜杠重试均未命中才执行。支持布尔值或接收事件并返回布尔值的异步函数 |
+| `timeout` | 动态兜底条件和事件处理器各自的超时秒数，默认 30 秒 |
 
 `group_only` 与 `private_only` 不应同时启用。
+
+动态 `fallback` 在匹配前执行。返回 `False` 让处理器按普通优先级参与匹配，返回 `True` 将它留到兜底阶段。判定超时或异常时，框架记录错误并按 `True` 处理。旧版同步判定函数在工作线程中执行，保留插件上下文。线程不会随超时强制停止，判定函数应只读取事件。
 
 ## 事件类型
 
 | 类型 | 示例 |
 | --- | --- |
 | 消息 | `message`、`message_sent` |
-| 通知 | `notice.group_increase`、`notice.notify` |
-| 请求 | `request.friend`、`request.group` |
+| 通知 | `notice.group_increase`、`notice.notify`、`notice.notify.poke` |
+| 请求 | `request.friend`、`request.group`、`request.group.invite` |
 | 元事件 | `meta_event.lifecycle`、`meta_event.heartbeat` |
 
 ```python
@@ -113,7 +130,14 @@ async def welcome(event, match):
     })
 ```
 
-非消息事件没有正文时会使用事件类型参与正则匹配。
+非消息事件没有正文时会使用订阅类型参与正则匹配。订阅 `notice.notify` 可以接到所有此类通知，正则仍匹配 `notice.notify`。只关心戳一戳时使用下列写法。一个处理器同时订阅父类和子类型也只调用一次。
+
+```python
+@handler(r'.*', event_types='notice.notify.poke', group_only=True, cooldown=3)
+async def poke(event, match):
+    if str(event.target_id) == event.self_id:
+        await event.call_api('send_group_msg', {'group_id': event.group_id, 'message': '我在！'})
+```
 
 ## Event
 
@@ -125,7 +149,7 @@ async def welcome(event, match):
 | `time` | Unix 时间戳 |
 | `self_id` | 当前机器人账号 |
 | `post_type` | OneBot 事件大类 |
-| `event_type` | 完整分发类型 |
+| `event_type` | 事件类型，如 `notice.notify`。更细的分类读取 `sub_type` |
 | `source` | 诊断来源，不用于业务分支 |
 | `extra` | 非固定扩展字段 |
 
@@ -141,7 +165,7 @@ await event.reply_image('https://example.com/a.png')
 result = await event.call_api('get_group_info', {'group_id': event.group_id})
 ```
 
-后台任务或非消息事件使用全局 API，并显式传入 `self_id`：
+通知、请求和元事件同样支持 `event.call_api()`，自动使用当前账号。后台任务使用全局 API 时请显式传入 `self_id`。
 
 ```python
 from core.plugins import get_api
@@ -154,6 +178,34 @@ await get_api().send_private_msg(
 ```
 
 完整动作与消息段见 [OneBot API](ONEBOT_API.md)。
+
+## 事件钩子
+
+插件和[模块](MODULE_DEVELOPMENT.md)共用同一套钩子。插件可以只注册钩子。下例为 `/hi` 添加中文命令别名，保留原消息段、`raw_message` 和日志原文。
+
+```python
+from core.plugins import current_plugin
+
+ctx = current_plugin()
+
+
+@ctx.hook('before_event', priority=50, timeout=2)
+async def alias(event):
+    if event.post_type == 'message' and event.content == '/hi':
+        event.content = '你好'
+    return event
+
+
+@ctx.hook('after_event')
+async def observe(event):
+    ctx.log.debug('账号 %s 完成事件 %s', event.self_id, event.event_type)
+```
+
+- `on_raw_event` 在去重和会话排队之后广播，收到的对象已经完成 OneBot 字段规范化。
+- `before_event` 依次传递返回值。请返回原事件或同一账号的替代事件。返回 `None` 会跳过后续前置钩子、常规日志和插件分发。不要改写 `self_id`。
+- `after_event` 在处理结束时广播一次。前置钩子拦截、无处理器命中或处理器报错时也会调用。重复上报或入队失败的事件不会触发这些钩子。
+- 钩子按 `priority` 从小到大执行，同优先级按注册顺序执行。默认优先级为 100，单次超时为 30 秒。异常和超时会记录日志，管道继续使用上一步的值。
+- 插件钩子遵守机器人绑定和子文件开关。子文件的显式账号绑定优先于目录绑定。停用 `main.py` 会停用整个插件。
 
 ## 生命周期
 
@@ -180,7 +232,7 @@ async def stop():
             await worker
 ```
 
-卸载时必须取消任务并关闭 HTTP 客户端、数据库连接和文件句柄。
+卸载时必须取消任务并关闭 HTTP 客户端、数据库连接和文件句柄。加载失败进行清理时，部分资源可能还未创建，卸载回调应允许这种情况。热重载成功后框架会移除旧版本注册的钩子。代码更新失败时保留原版本，修正文件后再触发重载。
 
 ## 中间件
 

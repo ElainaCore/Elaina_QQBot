@@ -2,7 +2,9 @@
 
 import asyncio
 import os
+import tempfile
 import time
+from pathlib import Path
 
 import aiohttp as _aiohttp
 
@@ -14,7 +16,7 @@ from web.tools._updater.shared import (
     clear_mirror_cache,  # noqa: F401  # 供处理器模块复用
 )
 
-_mirror_testing = None  # 防止并发触发重复测速
+_mirror_testing: asyncio.Task[list[dict]] | None = None
 
 
 async def _test_one_mirror(session, mirror, timeout=3):
@@ -68,53 +70,67 @@ async def test_all_mirrors(timeout=3):
     return results
 
 
-async def get_fast_mirrors(force=False):
-    """获取按延迟排序的可用镜像列表 (磁盘缓存 30 分钟)"""
+async def _measure_available_mirrors() -> list[dict]:
+    results = await test_all_mirrors()
+    available = [row for row in results if row['success']]
+    await asyncio.to_thread(_save_mirror_cache, available)
+    return available
+
+
+def _finish_measurement(task: asyncio.Task[list[dict]]) -> None:
+    global _mirror_testing
+    if task is _mirror_testing:
+        _mirror_testing = None
+    if not task.cancelled():
+        task.exception()  # 所有请求都已断开时，也要回收后台异常。
+
+
+async def get_fast_mirrors(force: bool = False) -> list[dict]:
+    """复用同一轮测速的可用结果，某个请求取消时其他请求可继续等待。"""
     global _mirror_testing
     if not force:
-        cached = _load_mirror_cache()
+        cached = await asyncio.to_thread(_load_mirror_cache)
         if cached:
             return cached
-    if _mirror_testing and not _mirror_testing.done():
-        return await _mirror_testing
-    _mirror_testing = asyncio.create_task(test_all_mirrors(), name='mirror-latency-test')
-    try:
-        results = await _mirror_testing
-    finally:
-        _mirror_testing = None
-    ok = [r for r in results if r['success']]
-    _save_mirror_cache(ok)
-    return ok
+    if _mirror_testing is None or _mirror_testing.done():
+        _mirror_testing = asyncio.create_task(_measure_available_mirrors(), name='mirror-latency-test')
+        _mirror_testing.add_done_callback(_finish_measurement)
+    return await asyncio.shield(_mirror_testing)
+
+
+async def stop_mirror_test() -> None:
+    task = _mirror_testing
+    if task is not None and not task.done():
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 # ==================== 环境检测 ====================
 
 
-def detect_environment():
+def detect_environment(base_dir: str | Path | None = None):
     """检测运行环境, 返回 {docker, writable, warning}"""
-    info = {'docker': False, 'writable': True, 'warnings': []}
+    warnings: list[str] = []
+    info = {'docker': False, 'writable': True, 'warnings': warnings}
     # 检测 Docker 环境
     if os.path.exists('/.dockerenv'):
         info['docker'] = True
     else:
         try:
             with open('/proc/1/cgroup') as f:
-                if 'docker' in f.read() or 'containerd' in f.read():
+                cgroup = f.read()
+                if 'docker' in cgroup or 'containerd' in cgroup:
                     info['docker'] = True
         except Exception:
             pass
     # 可写性检测
     try:
-        test_file = os.path.join(
-            os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
-            '.write_test',
-        )
-        with open(test_file, 'w') as f:
-            f.write('test')
-        os.remove(test_file)
-    except Exception:
+        root = Path(base_dir) if base_dir else Path(__file__).resolve().parents[3]
+        with tempfile.NamedTemporaryFile(dir=root, prefix='.write-test-') as probe:
+            probe.write(b'test')
+    except OSError:
         info['writable'] = False
-        info['warnings'].append('项目目录不可写, 更新将失败')
+        warnings.append('项目目录不可写, 更新将失败')
     if info['docker']:
-        info['warnings'].append('检测到 Docker 环境, 请确保项目目录已挂载 volume 以持久化更新')
+        warnings.append('检测到 Docker 环境, 请确保项目目录已挂载 volume 以持久化更新')
     return info

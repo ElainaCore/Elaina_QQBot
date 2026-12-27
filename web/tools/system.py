@@ -26,16 +26,19 @@ _start_time = datetime.now()
 _last_gc = 0.0
 _GC_INTERVAL = 30
 _info_cache: tuple[float, dict[str, Any] | None] = (0.0, None)
+_info_lock = asyncio.Lock()
 _INFO_CACHE_TTL = 5
 _app = None
-_cpu_model_cache = None
+_cpu_model_cache: str | None = None
 _io_sample_lock = threading.Lock()
 _io_sample: tuple[float, dict[str, int], dict[str, int]] | None = None
 
 
 def set_context(app_instance, start_time=None):
-    global _app, _start_time
+    global _app, _start_time, _info_cache, _info_lock
     _app = app_instance
+    _info_cache = (0.0, None)
+    _info_lock = asyncio.Lock()
     _common.set_app(app_instance)
     if start_time:
         _start_time = start_time
@@ -47,15 +50,14 @@ def _cpu_model():
         return _cpu_model_cache
     model = ''
     try:
-        if _IS_WINDOWS:
+        if sys.platform == 'win32':
             import winreg
 
-            key = winreg.OpenKey(
+            with winreg.OpenKey(
                 winreg.HKEY_LOCAL_MACHINE,
                 r'HARDWARE\DESCRIPTION\System\CentralProcessor\0',
-            )
-            model = winreg.QueryValueEx(key, 'ProcessorNameString')[0].strip()
-            winreg.CloseKey(key)
+            ) as key:
+                model = winreg.QueryValueEx(key, 'ProcessorNameString')[0].strip()
         else:
             with open('/proc/cpuinfo') as f:
                 for line in f:
@@ -103,14 +105,6 @@ def _get_hw_info() -> dict:
 
     disk = psutil.disk_usage(os.path.abspath(os.getcwd()))
     io_info = _get_io_info()
-    request_info = _get_request_info()
-
-    plugins_count = bots_count = 0
-    if _app:
-        pm = getattr(_app, 'plugin_manager', None)
-        if pm:
-            plugins_count = getattr(pm, 'handler_count', 0)
-        bots_count = len(_common.connected_ids())
 
     return {
         'platform': 'windows' if _IS_WINDOWS else 'linux',
@@ -128,11 +122,8 @@ def _get_hw_info() -> dict:
         'system_uptime': sys_uptime,
         'start_time': _start_time.strftime('%Y-%m-%d %H:%M:%S'),
         'system_version': platform.platform(),
-        'plugins_count': plugins_count,
-        'bots_count': bots_count,
         'network_io': io_info['network'],
         'disk_io': io_info['disk'],
-        'requests': request_info,
     }
 
 
@@ -229,19 +220,27 @@ def _dependency_info() -> dict:
 
 
 async def get_system_info() -> dict:
-    loop = asyncio.get_running_loop()
-    return await loop.run_in_executor(None, _get_hw_info)
+    info = await asyncio.to_thread(_get_hw_info)
+    # 连接表、请求计数和插件状态归事件循环所有，工作线程只采集系统数据。
+    info['requests'] = _get_request_info()
+    info['plugins_count'] = getattr(getattr(_app, 'plugin_manager', None), 'handler_count', 0)
+    info['bots_count'] = len(_common.connected_ids()) if _app else 0
+    pipeline = getattr(_app, 'event_pipeline', None)
+    storage = getattr(_app, 'log_service', None)
+    info['event_pipeline'] = pipeline.stats if pipeline else {}
+    info['log_queue'] = storage.stats if storage else {}
+    return info
 
 
 async def handle_system_info(request: web.Request):
     global _info_cache
     try:
-        now = time.time()
-        ts, data = _info_cache
-        if data and now - ts < _INFO_CACHE_TTL:
-            return web.json_response(data)
-        data = await get_system_info()
-        _info_cache = (now, data)
+        # 多个标签页同时轮询时共享一次硬件采样。
+        async with _info_lock:
+            ts, data = _info_cache
+            if data is None or time.monotonic() - ts >= _INFO_CACHE_TTL:
+                data = await get_system_info()
+                _info_cache = (time.monotonic(), data)
         return web.json_response(data)
     except Exception as e:
         log.error(f'获取系统信息失败: {e}')
@@ -250,7 +249,7 @@ async def handle_system_info(request: web.Request):
 
 async def handle_dependencies(request: web.Request):
     try:
-        return web.json_response(_dependency_info())
+        return web.json_response(await asyncio.to_thread(_dependency_info))
     except Exception as exc:
         return web.json_response({'error': str(exc)}, status=500)
 
@@ -304,7 +303,7 @@ async def handle_restart(request: web.Request):
 
     base = _common.base_dir()
     main_py = os.path.join(base, 'main.py')
-    if not os.path.exists(main_py):
+    if not await asyncio.to_thread(os.path.exists, main_py):
         return web.json_response({'success': False, 'error': 'main.py 不存在'})
 
     restarter = os.path.join(base, 'data', 'bot_restarter.py')

@@ -1,17 +1,26 @@
 """插件机器人绑定的加载、保存与应用。"""
 
 import asyncio
-import contextlib
 import os
 
 import yaml
 
 from core.foundation.logging import PLUGIN, get_logger
+from core.foundation.tasks import finish_before_cancel
+from core.services.files import write_text
 
 log = get_logger(PLUGIN, '管理器')
 
 
 class _PluginBotsMixin:
+    _base_dir: str
+    _config_lock: asyncio.Lock
+    _plugin_bots: dict[str, list[str]]
+    _all_handlers: list[dict]
+    _all_interceptors: list[dict]
+    _all_handler_filters: list[dict]
+    _all_api_interceptors: list[dict]
+
     @staticmethod
     def _normalize_plugin_bots(data):
         result = {}
@@ -24,36 +33,19 @@ class _PluginBotsMixin:
                 result[name] = bots
         return result
 
-    def _load_plugin_bots(self):
+    def _load_plugin_bots(self) -> dict[str, list[str]]:
         path = os.path.join(self._base_dir, 'data', 'plugin_bots.yaml')
         if not os.path.isfile(path):
-            self._plugin_bots = {}
-            return
+            return {}
         try:
             with open(path, encoding='utf-8') as file:
                 data = yaml.safe_load(file) or {}
             if not isinstance(data, dict):
                 raise ValueError('根节点必须是对象')
-            self._plugin_bots = self._normalize_plugin_bots(data)
+            return self._normalize_plugin_bots(data)
         except Exception as exc:
             log.warning(f'加载插件机器人绑定失败: {exc}')
-            self._plugin_bots = {}
-
-    async def _save_plugin_bots(self):
-        await asyncio.to_thread(self._write_plugin_bots_sync, dict(self._plugin_bots))
-
-    def _write_plugin_bots_sync(self, data):
-        path = os.path.join(self._base_dir, 'data', 'plugin_bots.yaml')
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        temp = path + '.tmp'
-        try:
-            with open(temp, 'w', encoding='utf-8') as file:
-                yaml.safe_dump(data, file, allow_unicode=True, sort_keys=False)
-            os.replace(temp, path)
-        except Exception as exc:
-            log.warning(f'保存插件机器人绑定失败: {exc}')
-            with contextlib.suppress(OSError):
-                os.remove(temp)
+            return {}
 
     def _apply_bot_bindings(self):
         for item in (
@@ -72,9 +64,16 @@ class _PluginBotsMixin:
         return {key: list(values) for key, values in self._plugin_bots.items()}
 
     async def set_plugin_bots(self, data):
-        self._plugin_bots = self._normalize_plugin_bots(data)
+        updated = self._normalize_plugin_bots(data)
+        async with self._config_lock:
+            content = await asyncio.to_thread(lambda: yaml.safe_dump(updated, allow_unicode=True, sort_keys=False))
+            await finish_before_cancel(asyncio.create_task(self._commit_plugin_bots(updated, content)))
+
+    async def _commit_plugin_bots(self, updated, content):
+        path = os.path.join(self._base_dir, 'data', 'plugin_bots.yaml')
+        await write_text(path, content)
+        self._plugin_bots = updated
         self._apply_bot_bindings()
-        await self._save_plugin_bots()
 
 
 def _resolve_allowed_bots(mapping, plugin_name, file_name):

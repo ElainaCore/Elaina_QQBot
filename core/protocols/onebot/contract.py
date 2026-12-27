@@ -40,6 +40,7 @@ FIELD_ALIASES: dict[str, tuple[str, ...]] = {
     'real_id': ('realId',),
     'real_seq': ('realSeq',),
     'user_id': ('userId',),
+    'operator_id': ('operatorId',),
     'group_id': ('groupId',),
     'group_name': ('groupName',),
     'target_id': ('targetId', 'targetUin'),
@@ -61,11 +62,7 @@ def _missing_field(value: Any, canonical: str = '') -> bool:
     """判断入口字段是否实际缺失；QQ 身份字段的 0 只是占位值。"""
     if value in (None, ''):
         return True
-    if canonical in _IDENTIFIER_FIELDS and value == 0:
-        return True
-    if canonical in _IDENTIFIER_FIELDS and isinstance(value, str) and value.strip() == '0':
-        return True
-    return False
+    return canonical in _IDENTIFIER_FIELDS and (value == 0 or isinstance(value, str) and value.strip() == '0')
 
 
 def first_field(data: dict[str, Any], canonical: str, *aliases: str) -> Any:
@@ -107,7 +104,6 @@ def normalize_message_kind(value: Any, *, default: str = MessageKind.PRIVATE) ->
         return MessageKind.PRIVATE
     if text in {'group', '群', 'group_chat'}:
         return MessageKind.GROUP
-    # OneBot v11 的 message_type 只有 group/private；未知来源字段不能
     return default
 
 
@@ -116,7 +112,7 @@ def normalize_int(value: Any, default: int = 0) -> int:
         return default
     try:
         return int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -129,36 +125,34 @@ def normalize_role(value: Any) -> str:
     return 'member'
 
 
-def event_ordering_key(event: Any) -> str:
-    """返回严格基于规范字段的会话排序键。"""
+def event_dispatch_type(kind: str, subtype: Any) -> str:
+    """按事件大类读取对应子类型，扩展字段不参与判断。"""
+    if kind in (EventKind.NOTICE, EventKind.REQUEST, EventKind.META) and subtype:
+        return f'{kind}.{subtype}'
+    return kind
 
-    self_id = str(getattr(event, 'self_id', '') or '')
-    post_type = str(getattr(event, 'post_type', '') or '')
-    if post_type in {EventKind.MESSAGE, EventKind.MESSAGE_SENT}:
-        if str(getattr(event, 'message_type', '') or '') == MessageKind.GROUP:
-            conversation = str(getattr(event, 'group_id', '') or '')
-        else:
-            conversation = str(
-                getattr(event, 'target_id', None)
-                or getattr(event, 'user_id', '')
-                or ''
-            )
-    elif post_type == EventKind.NOTICE:
-        conversation = str(
-            getattr(event, 'group_id', None)
-            or getattr(event, 'user_id', None)
-            or getattr(event, 'operator_id', '')
-            or 'global'
-        )
-    elif post_type == EventKind.REQUEST:
-        conversation = str(
-            getattr(event, 'group_id', None)
-            or getattr(event, 'user_id', '')
-            or 'global'
-        )
-    else:
-        conversation = 'global'
-    return f'{self_id}:{post_type}:{conversation}'
+
+def event_conversation(event: Any) -> tuple[str, str]:
+    """消息、回显和同一会话的通知共享顺序。私聊的对端取决于方向。"""
+    kind = event.post_type
+    if kind in (EventKind.MESSAGE, EventKind.MESSAGE_SENT):
+        if event.message_type == MessageKind.GROUP:
+            return 'group', str(event.group_id or '')
+        peer = event.user_id
+        if kind == EventKind.MESSAGE_SENT or getattr(event, 'is_sent', False):
+            peer = getattr(event, 'target_id', None) or peer
+        return 'private', str(peer or '')
+    if kind in (EventKind.NOTICE, EventKind.REQUEST):
+        if group := getattr(event, 'group_id', None):
+            return 'group', str(group)
+        if peer := getattr(event, 'user_id', None) or getattr(event, 'operator_id', None):
+            return 'private', str(peer)
+    return kind, 'global'
+
+
+def event_ordering_key(event: Any) -> str:
+    scene, peer = event_conversation(event)
+    return f'{event.self_id}:{scene}:{peer}'
 
 
 def event_deduplication_key(event: Any) -> tuple[str, ...] | None:
@@ -184,8 +178,7 @@ def event_deduplication_key(event: Any) -> tuple[str, ...] | None:
     return (
         str(getattr(event, 'self_id', '') or ''),
         post_type,
-        str(getattr(event, 'message_type', '') or ''),
-        str(getattr(event, 'group_id', '') or ''),
+        *event_conversation(event),
         str(getattr(event, 'user_id', '') or ''),
         str(message_id),
     )
@@ -197,7 +190,9 @@ __all__ = [
     'MessageKind',
     'FIELD_ALIASES',
     'copy_canonical_fields',
+    'event_conversation',
     'event_deduplication_key',
+    'event_dispatch_type',
     'event_ordering_key',
     'normalize_event_kind',
     'normalize_int',

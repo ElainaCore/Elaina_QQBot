@@ -5,12 +5,11 @@ from __future__ import annotations
 from collections import OrderedDict
 from typing import Any
 
+from core.protocols.onebot.contract import normalize_int
 
-def _as_int(value: Any) -> int:
-    try:
-        return int(value or 0)
-    except (TypeError, ValueError):
-        return 0
+
+def _sequence(payload: dict) -> int:
+    return normalize_int(payload.get('real_seq') or payload.get('message_seq') or payload.get('sequence'))
 
 
 class MessageCache:
@@ -19,31 +18,48 @@ class MessageCache:
     def __init__(self, limit: int = 2000) -> None:
         self._limit = max(1, int(limit))
         self._items: OrderedDict[tuple[str, int], dict[str, Any]] = OrderedDict()
+        self._sequences: dict[tuple[str, int], set[int]] = {}
 
-    def put(self, payload: dict[str, Any], scope: str = "") -> None:
-        message_id = _as_int(payload.get("message_id"))
+    def _forget(self, key: tuple[str, int]) -> None:
+        scope, message_id = key
+        old = self._items.pop(key)
+        seq_key = scope, _sequence(old)
+        ids = self._sequences.get(seq_key)
+        if ids is not None:
+            ids.discard(message_id)
+            if not ids:
+                del self._sequences[seq_key]
+
+    def put(self, payload: dict[str, Any], scope: str = '') -> None:
+        message_id = normalize_int(payload.get('message_id'))
         if not message_id:
             return
-        key = (str(scope), abs(message_id))
+        scope = str(scope)
+        key = (scope, message_id)
+        if key in self._items:
+            self._forget(key)
         self._items[key] = dict(payload)
-        self._items.move_to_end(key)
+        if sequence := _sequence(payload):
+            self._sequences.setdefault((scope, sequence), set()).add(message_id)
         while len(self._items) > self._limit:
-            self._items.popitem(last=False)
+            self._forget(next(iter(self._items)))
 
-    def get(self, message_id: int, scope: str = "") -> dict[str, Any] | None:
-        target = abs(_as_int(message_id))
+    def get(self, message_id: int, scope: str = '') -> dict[str, Any] | None:
+        target = normalize_int(message_id)
         if not target:
             return None
         cached = self._items.get((str(scope), target))
         if cached is not None:
             return dict(cached)
-        for (item_scope, _), item in reversed(self._items.items()):
-            if item_scope != str(scope):
-                continue
-            sequence = item.get("real_seq") or item.get("message_seq") or item.get("sequence")
-            if abs(_as_int(sequence)) == target:
-                return dict(item)
-        return None
+        return self.by_sequence(target, scope)
+
+    def by_sequence(self, sequence: int, scope: str = '') -> dict[str, Any] | None:
+        """只在账号下序号唯一时兼容旧调用。不同群的序号可能重复。"""
+        scope = str(scope)
+        ids = self._sequences.get((scope, sequence))
+        if not ids or len(ids) != 1:
+            return None
+        return dict(self._items[(scope, next(iter(ids)))])
 
     def __len__(self) -> int:
         return len(self._items)

@@ -64,6 +64,7 @@ def _parse_fields(data: bytes) -> list[tuple[int, int, Any]]:
         tag, wire_type = key >> 3, key & 7
         if tag <= 0:
             raise ValueError('无效的 protobuf 字段标记')
+        value: int | bytes
         if wire_type == 0:
             value, offset = _read_varint(data, offset)
         elif wire_type == 1:

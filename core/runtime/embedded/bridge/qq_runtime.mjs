@@ -296,7 +296,7 @@ class QQInstance {
   }
   setStatus(status, extra) {
       this.runtime = { ...this.runtime, status, ...extra };
-    log(this.botConfig.id, "状态变更:", status, extra ? safeJson(extra, 200) : "");
+    log(this.botConfig.id, "状态变更:", status);
       this.statusCallback?.(this.runtime);
   }
   async start() {
@@ -5019,6 +5019,7 @@ class QQInstance {
         clearQuickFallback();
         quickLoginInProgress = false;
         if (attempt === 0) {
+          clearQrScanFallback();
           qrRequestAttempts = 0;
           qrAvailable = false;
           clearQrRequest();
@@ -5059,7 +5060,7 @@ class QQInstance {
         const uid = String(result.uid || result.userUid || result.accountUid || pendingLogin?.uid || "");
         const uin = String(result.uin || result.account || result.mainAccount || result.accountUin || pendingLogin?.uin || this.botConfig.uin || "");
         if (!uid || !uin) {
-          logErr(id, "[LOGIN] 登录回调缺少 uid/uin:", safeJson(loginResult));
+          logErr(id, "[LOGIN] 登录回调缺少 uid/uin");
           requestQrCode("登录信息不完整");
           return;
         }
@@ -5068,7 +5069,7 @@ class QQInstance {
         clearQrScanFallback();
         clearQrRequest();
         const nick = String(result.nickName || result.nickname || result.nick || pendingLogin?.nickName || "");
-        log(id, "[LOGIN] 登录成功，账号:", uin, "uid:", uid);
+        log(id, "[LOGIN] 登录成功");
         // 将本次成功登录标记为可自动恢复。部分 QQNT 版本不会在扫码
         // 成功后自动更新该标记，导致下一次启动又回到二维码流程。
         try {
@@ -5089,13 +5090,13 @@ class QQInstance {
         resolve({ uid, uin, nick, online: true });
       };
       const loginListener = new LoginListener();
-      loginListener.onUserLoggedIn = (userid) => {
-        const message = "当前账号(" + userid + ")已登录,无法重复登录";
+      loginListener.onUserLoggedIn = () => {
+        const message = "当前账号已登录，无法重复登录";
         logErr(id, "[LOGIN] onUserLoggedIn:", message);
         this.setStatus("logging_in", { error: message });
       };
       loginListener.onQRCodeLoginSucceed = (loginResult) => {
-        log(id, "[LOGIN] onQRCodeLoginSucceed:", safeJson(loginResult, 500));
+        log(id, "[LOGIN] 扫码登录回调成功");
         completeLogin(loginResult);
       };
       loginListener.onLoginConnected = () => {
@@ -5123,7 +5124,7 @@ class QQInstance {
             // 只要本地存在完整的历史登录记录就先尝试恢复会话，失败时
             // 再回退二维码，避免每次重启都强制用户重新扫码。
             if (loginInfo && loginInfo.uid) {
-              log(id, "[LOGIN] 尝试恢复历史登录:", uin, "isQuickLogin=", String(loginInfo.isQuickLogin));
+              log(id, "[LOGIN] 尝试恢复历史登录");
               pendingLogin = loginInfo;
               quickLoginInProgress = true;
               try {
@@ -5156,6 +5157,7 @@ class QQInstance {
         };
       };
       loginListener.onQRCodeGetPicture = (data) => {
+        if (isLogined) return;
         const { qrcodeUrl, qrcodeBase64 } = normalizeQrData(data);
         qrAvailable = Boolean(qrcodeUrl || qrcodeBase64);
         clearQrRequest();
@@ -5181,14 +5183,13 @@ class QQInstance {
           }
         }
       };
-      loginListener.onLoginFailed = (...args) => {
-        const errorText = safeJson(args, 800);
-        logErr(id, "[LOGIN] onLoginFailed:", errorText);
+      loginListener.onLoginFailed = () => {
+        logErr(id, "[LOGIN] 登录失败");
         if (quickLoginInProgress) requestQrCode("快速登录回调失败");
-        else if (!isLogined) this.setStatus("logging_in", { error: "登录失败: " + errorText });
+        else if (!isLogined) this.setStatus("logging_in", { error: "登录失败，请在手机 QQ 中检查登录状态" });
       };
-      loginListener.onQRCodeSessionQuickLoginFailed = (...args) => {
-        logErr(id, "[LOGIN] onQRCodeSessionQuickLoginFailed:", safeJson(args, 800));
+      loginListener.onQRCodeSessionQuickLoginFailed = () => {
+        logErr(id, "[LOGIN] 快速登录会话失效");
         requestQrCode("快速登录会话失效");
       };
       loginListener.onLoginConnecting = () => {
@@ -5197,13 +5198,13 @@ class QQInstance {
       loginListener.onLoginDisConnected = () => {
         log(id, "[LOGIN] onLoginDisConnected");
       };
-      loginListener.onLoginState = (...args) => {
-        log(id, "[LOGIN] onLoginState:", safeJson(args, 400));
+      loginListener.onLoginState = () => {
+        log(id, "[LOGIN] 登录状态更新");
       };
-      loginListener.onQRCodeSessionUserScaned = (...args) => {
+      loginListener.onQRCodeSessionUserScaned = () => {
+        if (isLogined) return;
         log(id, "[LOGIN] 用户已扫码");
-        log(id, "[LOGIN] 扫码回调参数:", safeJson(args, 300));
-        this.setStatus("logging_in", { error: "" });
+        this.setStatus("logging_in", { qrcodeUrl: "", qrcodeBase64: "", qrcode: "", error: "" });
         clearQrScanFallback();
         qrScanFallbackTimer = setTimeout(async () => {
           if (isLogined) return;
@@ -5215,7 +5216,7 @@ class QQInstance {
               ? list.find((item) => String(item?.uin || "") === expectedUin)
               : list.find((item) => item?.uin && item?.uid);
             if (candidate?.uin && candidate?.uid && this.loginService.getMsfStatus() !== 3) {
-              log(id, "[LOGIN] 未收到标准成功回调，使用扫码后的登录记录完成登录:", String(candidate.uin));
+              log(id, "[LOGIN] 未收到标准成功回调，使用扫码后的登录记录完成登录");
               completeLogin(candidate);
             }
           } catch (error) {

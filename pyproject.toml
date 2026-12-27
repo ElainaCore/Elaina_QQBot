@@ -25,13 +25,14 @@ packages = []
 [tool.mypy]
 python_version = "3.11"
 strict = false
+check_untyped_defs = true
 warn_unused_configs = true
 ignore_missing_imports = true
 exclude = [
-    "modules/",
-    "plugins/",
-    "data/",
-    "web/dist/",
+    "^modules/",
+    "^plugins/",
+    "^data/",
+    "^web/dist/",
 ]
 
 [tool.ruff]
@@ -39,8 +40,9 @@ target-version = "py311"
 line-length = 160
 
 [tool.ruff.lint]
-select = ["E", "F", "W", "I", "N", "UP", "B", "SIM"]
-ignore = ["E501"]
+select = ["E", "F", "W", "I", "N", "UP", "B", "SIM", "ASYNC"]
+# 网络请求和生命周期接口保留可由调用方指定的超时参数。
+ignore = ["E501", "ASYNC109"]
 
 [tool.ruff.format]
 quote-style = "single"

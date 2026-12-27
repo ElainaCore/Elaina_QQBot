@@ -51,7 +51,7 @@ _NOISE_MARKERS = (
     '如果控制台二维码无法扫码',
     '二维码已保存到',
 )
-_WARNING_MARKERS = ('error', 'failed', 'exception', 'fatal', '启动失败', '登录失败', '加载失败', '初始化失败', '崩溃')
+_WARNING_MARKERS = ('permission denied', 'shared libraries', 'not found', 'cannot open display', 'error', 'failed', 'exception', 'fatal', '启动失败', '登录失败', '加载失败', '初始化失败', '崩溃')
 _CRASH_START_MARKERS = (
     '[BuglyManager.cpp][UploadBugly]',
     '[NativeCrashHandler.cpp]',

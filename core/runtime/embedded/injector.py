@@ -8,9 +8,10 @@ import ctypes
 import os
 import platform
 import re
+import sys
 from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import psutil
 
@@ -21,7 +22,7 @@ _LOAD_THREAD_TIMEOUT_MS = 20_000
 _UNLOAD_THREAD_TIMEOUT_MS = 10_000
 _INVALID_HANDLE = ctypes.c_void_p(-1).value
 
-if os.name == 'nt':
+if sys.platform == 'win32' or TYPE_CHECKING:
     import ctypes.wintypes as wt
 
     _MEM_COMMIT = 0x00001000
@@ -57,6 +58,7 @@ if os.name == 'nt':
             ('szExePath', ctypes.wintypes.WCHAR * 260),
         ]
 
+if sys.platform == 'win32':
     _k32 = ctypes.WinDLL('kernel32', use_last_error=True)
     _k32.OpenProcess.restype = wt.HANDLE
     _k32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
@@ -193,6 +195,8 @@ class NativeQQInjector:
     # 同步实现（全部在线程中执行，绝不阻塞事件循环）
 
     def _load_sync(self, pid: int) -> dict[str, Any]:
+        if sys.platform != 'win32':
+            raise NativeInjectorUnavailable('当前环境不支持 QQ 连接', 'UNAVAILABLE')
         self._verify_target_sync(pid)
         pipes = self._pipe_pids()
         owned = pid in self._owned_pids
@@ -220,6 +224,8 @@ class NativeQQInjector:
         return {'pid': pid, 'loaded': True, 'owned': True, 'alreadyLoaded': False, 'method': 'remote-loadlibraryw'}
 
     def _unload_sync(self, pid: int) -> dict[str, Any]:
+        if sys.platform != 'win32':
+            raise NativeInjectorUnavailable('当前环境不支持 QQ 连接', 'UNAVAILABLE')
         if pid not in self._owned_pids:
             if pid in self._pipe_pids():
                 raise NativeInjectionError('运行时已加载，但当前框架不持有它的卸载句柄', 'HANDLE_NOT_OWNED')
@@ -287,8 +293,8 @@ class NativeQQInjector:
 
     @staticmethod
     def _framework_is_admin() -> bool:
-        if os.name != 'nt':
-            return os.geteuid() == 0  # type: ignore[attr-defined]
+        if sys.platform != 'win32':
+            return False
         try:
             return bool(ctypes.windll.shell32.IsUserAnAdmin())
         except (AttributeError, OSError):
@@ -296,6 +302,8 @@ class NativeQQInjector:
 
     @staticmethod
     def _ensure_target_x64(handle: int) -> None:
+        if sys.platform != 'win32':
+            raise NativeInjectorUnavailable('当前环境不支持 QQ 连接', 'UNAVAILABLE')
         wow64 = ctypes.wintypes.BOOL(False)
         if not _k32.IsWow64Process(handle, ctypes.byref(wow64)):
             raise NativeInjectionError(f'无法确认目标进程架构，Win32 错误码 {_win32_error()}', 'QUERY_FAILED')
@@ -304,6 +312,8 @@ class NativeQQInjector:
 
     @staticmethod
     def _raise_open_error(pid: int) -> None:
+        if sys.platform != 'win32':
+            raise NativeInjectorUnavailable('当前环境不支持 QQ 连接', 'UNAVAILABLE')
         error = _win32_error()
         if error == _ERROR_ACCESS_DENIED and not NativeQQInjector._framework_is_admin():
             raise NativeInjectionError('QQ 以管理员权限运行，请以管理员身份重启框架后再操作', 'ELEVATION_REQUIRED')
@@ -313,6 +323,8 @@ class NativeQQInjector:
 
     def _write_dll_path(self, handle: int) -> int:
         """在 QQ 进程内分配内存并写入 DLL 的绝对 Unicode 路径。"""
+        if sys.platform != 'win32':
+            raise NativeInjectorUnavailable('当前环境不支持 QQ 连接', 'UNAVAILABLE')
         payload = str(self.dll_path.resolve()) + '\x00'
         encoded = payload.encode('utf-16-le')
         size = len(encoded)
@@ -328,6 +340,8 @@ class NativeQQInjector:
 
     def _call_load_library(self, handle: int, pid: int, remote_path: int) -> None:
         """在 QQ 进程内调用 LoadLibraryW 并等待加载线程结束。"""
+        if sys.platform != 'win32':
+            raise NativeInjectorUnavailable('当前环境不支持 QQ 连接', 'UNAVAILABLE')
         kernel32 = _k32.GetModuleHandleW('kernel32.dll')
         if not kernel32:
             raise NativeInjectionError('无法获取 kernel32 模块句柄', 'LOAD_FAILED')
@@ -361,6 +375,8 @@ class NativeQQInjector:
 
     def _call_free_library(self, handle: int, pid: int, module: int) -> None:
         """在 QQ 进程内对 DLL 基址调用 FreeLibraryAndExitThread。"""
+        if sys.platform != 'win32':
+            raise NativeInjectorUnavailable('当前环境不支持 QQ 连接', 'UNAVAILABLE')
         kernel32 = _k32.GetModuleHandleW('kernel32.dll')
         if not kernel32:
             raise NativeInjectionError('无法获取 kernel32 模块句柄', 'UNLOAD_FAILED')
@@ -383,7 +399,7 @@ class NativeQQInjector:
 
     def _find_remote_module(self, pid: int) -> int | None:
         """枚举 QQ 进程模块，返回 qq-win32-x64.dll 的 HMODULE（未加载则 None）。"""
-        if _k32 is None:  # pragma: no cover
+        if sys.platform != 'win32':  # pragma: no cover
             return None
         snapshot = _k32.CreateToolhelp32Snapshot(_TH32CS_SNAP_MODULE | _TH32CS_SNAPMODULE32, pid)
         if snapshot in (None, 0, _INVALID_HANDLE):

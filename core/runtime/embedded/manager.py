@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import hmac
-import inspect
 import itertools
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -26,6 +27,8 @@ from aiohttp import web
 
 from core.foundation.branding import public_text
 from core.foundation.config import cfg
+from core.foundation.json_utils import loads_async
+from core.foundation.tasks import finish_in_thread, invoke_callback
 from core.protocols.onebot.api import get_supported_actions
 from core.protocols.onebot.contract import Channel
 from core.protocols.onebot.protocol import action_failed, action_ok, normalize_action_response
@@ -68,7 +71,7 @@ from core.runtime.embedded.process_control import (
     terminate_process_tree,
 )
 from core.runtime.qq.catalog import QQ_VERSIONS
-from core.runtime.qq.distribution import QQManager
+from core.runtime.qq.distribution import QQManager, get_qq_manager
 from core.runtime.qq.launcher import QQLauncher
 from core.services.files import write_json
 
@@ -87,6 +90,7 @@ class EmbeddedQQManager:
         self._xvfb_display = ''
         self._stopping: set[str] = set()
         self._memory_monitor = ProcessMemoryMonitor()
+        self._snapshot_lock = asyncio.Lock()
         self._control_queues: dict[str, asyncio.Queue[dict[str, Any]]] = {}
         self._priority_control_queues: dict[str, asyncio.Queue[dict[str, Any]]] = {}
         self._priority_control_pollers: set[str] = set()
@@ -105,7 +109,7 @@ class EmbeddedQQManager:
         self._accounts_file = self._base_dir / 'data' / 'embedded_qq' / 'accounts.json'
         self._deleted_accounts_file = self._accounts_file.with_name('deleted_accounts.json')
         self._accounts_file.parent.mkdir(parents=True, exist_ok=True)
-        self._qq_manager = QQManager(self._base_dir / 'data' / 'qq')
+        self._qq_manager = get_qq_manager(self._base_dir / 'data' / 'qq')
         self._deleted_bot_ids = self._load_deleted_accounts()
         self._load_accounts()
 
@@ -161,27 +165,43 @@ class EmbeddedQQManager:
         )
         return Path(raw)
 
+    @property
+    def qq_manager(self) -> QQManager:
+        return self._qq_manager
+
     @staticmethod
     def _valid_id(bot_id: str) -> bool:
-        return bool(re.fullmatch(r'[A-Za-z0-9._-]{1,80}', bot_id))
+        return bool(
+            re.fullmatch(r'[A-Za-z0-9._-]{1,80}', bot_id)
+            and bot_id.strip('._')
+            and bot_id.strip('._').lower() not in {'downloads', 'client', 'runtime', 'versions.json'}
+            and not re.match(r'(?i:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)', bot_id.strip('._'))
+        )
 
     def _data_dir(self, bot_id: str) -> Path:
-        raw = str(cfg.get('settings', 'embedded_qq.data_dir', 'data/qq') or 'data/qq')
-        base = Path(raw)
-        if not base.is_absolute():
-            base = self._base_dir / base
-        safe_id = re.sub(r'[^A-Za-z0-9._-]', '_', bot_id).strip('._') or 'account'
-        result = base / safe_id
+        result = self._data_dir_path(bot_id)
         result.mkdir(parents=True, exist_ok=True)
         return result
 
     def _data_dir_path(self, bot_id: str) -> Path:
+        if not self._valid_id(bot_id):
+            raise ValueError('内置 QQ 账号 ID 无效或与运行时目录冲突')
         raw = str(cfg.get('settings', 'embedded_qq.data_dir', 'data/qq') or 'data/qq')
-        base = Path(raw)
-        if not base.is_absolute():
-            base = self._base_dir / base
-        safe_id = re.sub(r'[^A-Za-z0-9._-]', '_', bot_id).strip('._') or 'account'
-        return (base / safe_id).resolve()
+        base = (self._base_dir / raw).resolve()
+        target = base / bot_id.strip('._')
+        if target.is_symlink() or target.resolve() != target:
+            raise ValueError('内置 QQ 账号目录不能是链接')
+        return target
+
+    @staticmethod
+    def _timestamp(value: object, default: float) -> float:
+        if not isinstance(value, (int, float, str)):
+            return default
+        try:
+            timestamp = float(value)
+        except (ValueError, TypeError, OverflowError):
+            return default
+        return timestamp if math.isfinite(timestamp) else default
 
     def _load_accounts(self) -> None:
         records: list[dict[str, Any]] = []
@@ -195,23 +215,32 @@ class EmbeddedQQManager:
         configured = cfg.get('settings', 'embedded_qq.accounts', []) or []
         if isinstance(configured, list):
             records.extend(item for item in configured if isinstance(item, dict))
+        directories: set[Path] = set()
         for item in records:
             bot_id = str(item.get('bot_id') or item.get('uin') or '').strip()
             if not bot_id or bot_id in self.bots or bot_id in self._deleted_bot_ids or not self._valid_id(bot_id):
                 continue
+            try:
+                directory = self._data_dir_path(bot_id)
+            except (OSError, ValueError):
+                log.warning('跳过目录无效的内置 QQ 账号 %s', bot_id)
+                continue
+            if directory in directories:
+                log.warning('跳过目录重复的内置 QQ 账号 %s', bot_id)
+                continue
+            directories.add(directory)
             self.bots[bot_id] = EmbeddedBot(
                 bot_id=bot_id,
                 bridge_port=self._parse_bridge_port(item.get('bridge_port')),
                 bridge_token=str(item.get('bridge_token') or secrets.token_urlsafe(32)),
-                # 不在框架启动时探测/校验 QQ 版本。只有真正启动 HookQQ
                 qq_version_key=str(item.get('qq_version_key') or item.get('version_key') or ''),
                 qq_path=str(item.get('qq_path') or ''),
                 uin=str(item.get('uin') or ''),
                 nickname=str(item.get('nickname') or ''),
                 force_quick_login=bool(item.get('force_quick_login', False)),
                 enabled=bool(item.get('enabled', True)),
-                created_at=float(item.get('created_at') or time.time()),
-                last_seen=float(item.get('last_seen') or 0),
+                created_at=self._timestamp(item.get('created_at'), time.time()),
+                last_seen=self._timestamp(item.get('last_seen'), 0),
             )
         for bot in self.bots.values():
             self._assign_bridge_port(bot)
@@ -289,9 +318,28 @@ class EmbeddedQQManager:
         force_quick_login: bool = False,
         qq_path: str = '',
     ) -> EmbeddedBot:
+        async with self._lock:
+            return await self._create_bot_locked(bot_id, nickname, uin, qq_version_key, force_quick_login, qq_path)
+
+    async def _create_bot_locked(
+        self,
+        bot_id: str,
+        nickname: str = '',
+        uin: str = '',
+        qq_version_key: str = '',
+        force_quick_login: bool = False,
+        qq_path: str = '',
+    ) -> EmbeddedBot:
         bot_id = str(bot_id or uin).strip()
         if not self._valid_id(bot_id):
             raise ValueError('bot_id 只能包含字母、数字、点、下划线和短横线，长度 1-80')
+
+        def check_directory(existing: tuple[str, ...]) -> None:
+            target = self._data_dir_path(bot_id)
+            if any(key != bot_id and self._data_dir_path(key) == target for key in existing):
+                raise ValueError('该标识与已有账号共用数据目录，请换一个标识')
+
+        await asyncio.to_thread(check_directory, tuple(self.bots))
         if bot_id in self._deleted_bot_ids:
             self._deleted_bot_ids.discard(bot_id)
             await self._save_deleted_accounts()
@@ -300,7 +348,7 @@ class EmbeddedQQManager:
             bot = EmbeddedBot(
                 bot_id=bot_id,
                 bridge_port=0,
-                qq_version_key=self._normalize_version_key(qq_version_key),
+                qq_version_key=await asyncio.to_thread(self._normalize_version_key, qq_version_key),
                 qq_path=str(qq_path or ''),
                 uin=str(uin or ''),
                 nickname=str(nickname or ''),
@@ -314,36 +362,42 @@ class EmbeddedQQManager:
             if qq_version_key:
                 if bot.process and bot.process.returncode is None:
                     raise ValueError('请先停止机器人再切换 QQ 版本')
-                bot.qq_version_key = self._normalize_version_key(qq_version_key)
+                bot.qq_version_key = await asyncio.to_thread(self._normalize_version_key, qq_version_key)
             bot.force_quick_login = bool(force_quick_login)
             if qq_path:
                 bot.qq_path = str(qq_path)
         if not bot.qq_version_key:
-            bot.qq_version_key = self._normalize_version_key()
+            bot.qq_version_key = await asyncio.to_thread(self._normalize_version_key)
         await self._save_accounts()
         return bot
 
     async def set_bot_version(self, bot_id: str, version_key: str) -> EmbeddedBot:
-        bot = self.bots.get(bot_id)
-        if not bot:
-            raise ValueError('账号不存在')
-        if bot.process and bot.process.returncode is None:
-            raise ValueError('请先停止机器人再切换 QQ 版本')
-        bot.qq_version_key = self._normalize_version_key(version_key)
-        bot.status = 'offline' if self._find_qq_path(bot) else 'not_installed'
-        bot.error = ''
-        await self._save_accounts()
-        return bot
+        async with self._lock:
+            bot = self.bots.get(bot_id)
+            if not bot:
+                raise ValueError('账号不存在')
+            if bot.process and bot.process.returncode is None:
+                raise ValueError('请先停止机器人再切换 QQ 版本')
+            candidate = copy.copy(bot)
+            candidate.qq_version_key = await asyncio.to_thread(self._normalize_version_key, version_key)
+            candidate.qq_path = ''
+            executable = await asyncio.to_thread(self._find_qq_path, candidate)
+            bot.qq_version_key, bot.qq_path = candidate.qq_version_key, ''
+            bot.status = 'offline' if executable else 'not_installed'
+            bot.error = ''
+            await self._save_accounts()
+            return bot
 
     async def set_force_quick_login(self, bot_id: str, enabled: bool) -> EmbeddedBot:
-        bot = self.bots.get(bot_id)
-        if not bot:
-            raise ValueError('账号不存在')
-        if bot.process and bot.process.returncode is None:
-            raise ValueError('请先停止机器人再切换强制快速登录')
-        bot.force_quick_login = bool(enabled)
-        await self._save_accounts()
-        return bot
+        async with self._lock:
+            bot = self.bots.get(bot_id)
+            if not bot:
+                raise ValueError('账号不存在')
+            if bot.process and bot.process.returncode is None:
+                raise ValueError('请先停止机器人再切换强制快速登录')
+            bot.force_quick_login = bool(enabled)
+            await self._save_accounts()
+            return bot
 
     def _bridge_entry(self) -> Path:
         candidate = self._base_dir / 'core' / 'runtime' / 'embedded' / 'bridge' / 'qq_runtime.mjs'
@@ -360,28 +414,24 @@ class EmbeddedQQManager:
         return candidate
 
     def _find_qq_path(self, bot: EmbeddedBot | None = None) -> Path | None:
-        if bot and bot.qq_path:
-            candidate = Path(bot.qq_path)
+        key = bot.qq_version_key if bot else ''
+        configured = bot.qq_path if bot else ''
+        if key and not configured and key not in self._qq_manager.compatible_version_keys():
+            return None
+        if not configured and (not key or key == self._qq_manager.detect_platform()):
+            configured = cfg.get('settings', 'embedded_qq.qq_path', '') or os.environ.get('QQ_PATH', '')
+        if configured:
+            candidate = self._base_dir / Path(str(configured)).expanduser()
             if candidate.is_dir():
-                names = ('QQ.exe', 'qq', 'QQ') if os.name == 'nt' else ('qq', 'QQ', 'QQ.exe')
+                names = ('QQ.exe',) if sys.platform == 'win32' else ('qq', 'QQ', 'linuxqq')
                 candidate = next((candidate / name for name in names if (candidate / name).is_file()), candidate)
             if candidate.is_file() and candidate.name.lower() in {'qq', 'qq.exe', 'linuxqq'}:
                 return candidate.resolve()
-        if bot and bot.qq_version_key:
-            candidate = self._qq_manager.get_qq_executable(bot.qq_version_key)
-            return candidate.resolve() if candidate and candidate.is_file() else None
-        configured = cfg.get('settings', 'embedded_qq.qq_path', '') or os.environ.get('QQ_PATH', '')
-        candidate = Path(str(configured)) if configured else self._qq_manager.get_qq_executable()
-        if candidate and candidate.is_dir():
-            names = ('QQ.exe', 'qq', 'QQ') if os.name == 'nt' else ('qq', 'QQ', 'QQ.exe')
-            candidate = next((candidate / name for name in names if (candidate / name).is_file()), candidate)
-        if not candidate or not candidate.is_file():
-            return None
-        return candidate.resolve()
+            if bot and bot.qq_path:
+                return None
+        return self._qq_manager.get_qq_executable(key or None)
 
     def qq_ready(self, bot: EmbeddedBot | None = None) -> bool:
-        if sys.platform.startswith('linux'):
-            return bool(self._find_qq_path(bot))
         return bool(cfg.get('settings', 'embedded_qq.command', '') or self._find_qq_path(bot))
 
     async def _ensure_xvfb(self) -> str:
@@ -399,12 +449,16 @@ class EmbeddedQQManager:
             if os.environ.get('WAYLAND_DISPLAY'):
                 return ''
 
-            executable = shutil.which('Xvfb')
+            executable = await asyncio.to_thread(shutil.which, 'Xvfb')
             if not executable:
                 raise RuntimeError('Linux 无头运行需要 Xvfb，请先安装 xorg-x11-server-Xvfb 或 xvfb')
-            display_number = next(
-                (number for number in range(90, 200) if not Path(f'/tmp/.X{number}-lock').exists() and not Path(f'/tmp/.X11-unix/X{number}').exists()), None
-            )
+
+            def free_display() -> int | None:
+                return next(
+                    (number for number in range(90, 200) if not Path(f'/tmp/.X{number}-lock').exists() and not Path(f'/tmp/.X11-unix/X{number}').exists()), None
+                )
+
+            display_number = await asyncio.to_thread(free_display)
             if display_number is None:
                 raise RuntimeError('没有可用的 Xvfb display')
 
@@ -425,19 +479,22 @@ class EmbeddedQQManager:
                 start_new_session=True,
             )
             socket_path = Path(f'/tmp/.X11-unix/X{display_number}')
-            for _ in range(50):
-                if socket_path.exists():
-                    self._xvfb_process = process
-                    self._xvfb_display = display
-                    return display
-                if process.returncode is not None:
-                    break
-                await asyncio.sleep(0.1)
-            with contextlib.suppress(ProcessLookupError):
-                process.terminate()
-            with contextlib.suppress(Exception):
-                await process.wait()
-            raise RuntimeError(f'Xvfb 启动失败: {display}')
+            try:
+                for _ in range(50):
+                    if await asyncio.to_thread(socket_path.exists):
+                        self._xvfb_process = process
+                        self._xvfb_display = display
+                        return display
+                    if process.returncode is not None:
+                        break
+                    await asyncio.sleep(0.1)
+                raise RuntimeError(f'Xvfb 启动失败: {display}')
+            except BaseException:
+                with contextlib.suppress(ProcessLookupError):
+                    process.terminate()
+                with contextlib.suppress(Exception):
+                    await process.wait()
+                raise
 
     async def _stop_xvfb(self) -> None:
         async with self._xvfb_lock:
@@ -458,71 +515,34 @@ class EmbeddedQQManager:
 
     def _command(self, bot: EmbeddedBot, data_dir: Path) -> tuple[list[str], dict[str, str]]:
         configured = cfg.get('settings', 'embedded_qq.command', '')
-        if configured and not sys.platform.startswith('linux'):
+        if configured:
             command = (
                 [str(item) for item in configured]
                 if isinstance(configured, list)
                 else shlex.split(str(configured), posix=os.name != 'nt')
             )
+            if not command:
+                raise ValueError('内置 QQ 启动命令为空')
             if os.name == 'nt':
-                qq_path = self._command_qq_path(command) or self._find_qq_path() or self._qq_path(bot)
+                command = [arg.strip('"') for arg in command]
+                qq_path = self._command_qq_path(command) or self._qq_path(bot)
                 launcher = QQLauncher(qq_path, self._bridge_entry())
                 return command, {'QQ_PATH': str(qq_path), 'QQ_VERSION': launcher.validate_windows_version()}
-            return command, {}
+            return command, {'DISPLAY': self._xvfb_display} if self._xvfb_display else {}
         qq_path = self._qq_path(bot)
         launcher = QQLauncher(qq_path, self._bridge_entry())
+        # 始终保留干净的安装源，包括 root 可写的 /opt/QQ 和系统 QQ。
+        launcher = launcher.writable_runtime(self._qq_manager.base_dir / 'runtime', force_copy=True)
+        command = launcher.command(
+            data_dir,
+            headless=self.headless,
+            single_process=self.single_process,
+            quick_login=bot.uin if bot.force_quick_login else '',
+            linux_display=self._xvfb_display,
+        )
         if sys.platform.startswith('linux'):
-            # 系统安装的 QQ 通常位于 root 所有的 /opt/QQ，加载器不能直接写入。
-            # 复用一份框架可写副本，避免 Linux 分支提前返回而绕过权限回退。
-            runtime_root = self._base_dir / 'data' / 'qq_runtime'
-            launcher = launcher.writable_runtime(runtime_root)
-            try:
-                command = launcher.command(
-                    data_dir,
-                    headless=True,
-                    quick_login=bot.uin if bot.force_quick_login else '',
-                    linux_display=self._xvfb_display,
-                )
-            except PermissionError:
-                launcher = launcher.writable_runtime(runtime_root, force_copy=True)
-                command = launcher.command(
-                    data_dir,
-                    headless=True,
-                    quick_login=bot.uin if bot.force_quick_login else '',
-                    linux_display=self._xvfb_display,
-                )
             command = self._linux_cgroup_command(bot, command)
-            return command, dict(launcher.launch_env)
-        if os.name == 'nt' and bool(cfg.get('settings', 'embedded_qq.windows_hook_launch', False)):
-            # Windows Hook 启动模式：QQ 复制到隔离副本后装载 loader + 验签补丁，
-            launcher = launcher.hook_runtime()
-        elif os.name != 'nt':
-            try:
-                qq_path.relative_to(self._qq_manager.install_dir.resolve())
-            except ValueError:
-                launcher = launcher.writable_runtime(self._qq_manager.base_dir / 'runtime', force_copy=True)
-        try:
-            command = launcher.command(
-                data_dir,
-                headless=self.headless and not (
-                    os.name == 'nt'
-                    and bool(cfg.get('settings', 'embedded_qq.windows_hook_launch', False))
-                ),
-                single_process=self.single_process,
-                quick_login=bot.uin if bot.force_quick_login else '',
-            )
-            return command, dict(launcher.launch_env)
-        except PermissionError:
-            # 系统安装包通常归 root 所有；所有账号共享一份可写运行时副本，账号数据仍保持隔离。
-            runtime_root = self._base_dir / 'data' / 'qq_runtime'
-            launcher = launcher.writable_runtime(runtime_root)
-            command = launcher.command(
-                data_dir,
-                headless=self.headless,
-                single_process=self.single_process,
-                quick_login=bot.uin if bot.force_quick_login else '',
-            )
-            return command, dict(launcher.launch_env)
+        return command, dict(launcher.launch_env)
 
     @staticmethod
     def _command_qq_path(command: list[str]) -> Path | None:
@@ -568,9 +588,12 @@ class EmbeddedQQManager:
         command: list[str] | None = None,
         launch_env: dict[str, str] | None = None,
     ) -> dict[str, str]:
-        manager_url = f'http://127.0.0.1:{self._assign_bridge_port(bot)}'
+        # _start_bridge 已在主循环选定并绑定端口，工作线程只读取快照。
+        manager_url = f'http://127.0.0.1:{bot.bridge_port}'
         env = os.environ.copy()
-        configured_command = cfg.get('settings', 'embedded_qq.command', '') if not sys.platform.startswith('linux') else ''
+        env.pop('ELAINAQQ_SIGN_SERVER', None)
+        env.pop('SIGN_SERVER_URL', None)
+        configured_command = cfg.get('settings', 'embedded_qq.command', '')
         bridge_entry = str(self._bridge_entry())
 
         env.update(
@@ -601,11 +624,11 @@ class EmbeddedQQManager:
         )
         env.update(self._packet_backend_env())
         if os.name == 'nt':
-            # Windows 启动器不会转发任意 Chromium 参数；QQ 会从进程环境读取这些路径，
+            # Windows QQ 会从进程环境读取这些用户目录。
             app_data = data_dir / 'appdata'
             local_data = data_dir / 'localappdata'
             profile = data_dir / 'profile'
-            # profile 必须真实存在：QQ 主入口 getMacShareSandBoxPath 调
+            # QQ 初始化前需要创建用户目录。
             profile.mkdir(parents=True, exist_ok=True)
             (profile / 'AppData' / 'Roaming').mkdir(parents=True, exist_ok=True)
             (profile / 'AppData' / 'Local').mkdir(parents=True, exist_ok=True)
@@ -627,6 +650,9 @@ class EmbeddedQQManager:
             runtime_dir = data_dir / 'xdg-runtime'
             runtime_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
             env['XDG_RUNTIME_DIR'] = str(runtime_dir)
+            env['XDG_CONFIG_HOME'] = str(data_dir / '.config')
+            env['XDG_CACHE_HOME'] = str(data_dir / '.cache')
+            env['XDG_DATA_HOME'] = str(data_dir / '.local' / 'share')
         env['ELAINAQQ_BRIDGE_ENTRY'] = bridge_entry
         if launch_env:
             env.update(launch_env)
@@ -656,13 +682,13 @@ class EmbeddedQQManager:
             return
         def authorize(request: web.Request) -> None:
             supplied = request.headers.get('X-Elaina-Bridge-Token', '')
-            if not supplied or not hmac.compare_digest(supplied, bot.bridge_token):
+            if not supplied or not hmac.compare_digest(supplied.encode(), bot.bridge_token.encode()):
                 raise web.HTTPUnauthorized(text='桥接令牌无效')
 
         async def read_payload(request: web.Request) -> dict[str, Any]:
             authorize(request)
             try:
-                payload = await request.json()
+                payload = await loads_async(await request.read())
             except (ValueError, UnicodeDecodeError) as exc:
                 raise web.HTTPBadRequest(text='请求正文必须是 JSON 对象') from exc
             if not isinstance(payload, dict):
@@ -855,11 +881,24 @@ class EmbeddedQQManager:
             if bot.enabled:
                 await self.start(bot_id)
 
+    def _prepare_launch(self, bot: EmbeddedBot, data_dir: Path) -> tuple[list[str], dict[str, str], Path, str]:
+        """目录准备、版本检查和命令解析均在同一工作线程完成。"""
+        command, launch_env = self._command(bot, data_dir)
+        command_qq = self._command_qq_path(command)
+        cwd = command_qq.parent if command_qq else data_dir
+        if command_qq and sys.platform.startswith('linux'):
+            cwd = self._bridge_entry().parent
+        env = self._env(bot, data_dir, command, launch_env)
+        return command, env, cwd, launch_env.get('ELAINAQQ_HEADLESS_RUNTIME', '') or 'qq-runtime'
+
     async def start(self, bot_id: str) -> EmbeddedBot:
         async with self._lock:
             bot = self.bots.get(bot_id)
             if bot is None:
-                bot = await self.create_bot(bot_id)
+                bot = await self._create_bot_locked(bot_id)
+            if not self.enabled:
+                bot.status, bot.error = 'error', '内置 QQ 已禁用'
+                return bot
             if os.name == 'nt' and not self.hookqq_mode:
                 bot.status = 'error'
                 bot.error = '当前为普通注入 QQ 模式；请使用“QQ 注入”，或开启内置 HookQQ 模式'
@@ -867,31 +906,32 @@ class EmbeddedQQManager:
                 return bot
             if bot.process and bot.process.returncode is None:
                 return bot
-            if not self.qq_ready(bot):
+            if not await asyncio.to_thread(self.qq_ready, copy.copy(bot)):
                 bot.enabled = True
-                bot.status, bot.error = 'not_installed', ''
+                bot.status = 'not_installed'
+                bot.error = '请在接入中心的“内置 QQ”页安装所选版本'
+                if bot.qq_version_key and bot.qq_version_key not in await asyncio.to_thread(self._qq_manager.compatible_version_keys):
+                    bot.error = '已有账号选择的 QQ 版本不适用于当前系统，请重新选择并安装本机版本'
+                elif bot.qq_path:
+                    bot.error = '找不到账号指定的 QQ 路径，请检查路径或重新选择版本'
                 bot.qr_code = bot.qr_url = ''
                 await self._save_accounts()
                 return bot
             bot.enabled = True
             bot.status, bot.error = 'logging_in', ''
             bot.qr_code = bot.qr_url = ''
-            data_dir = self._data_dir(bot.bot_id)
             try:
+                data_dir = await finish_in_thread(self._data_dir, bot.bot_id)
                 await self._start_bridge(bot)
                 if sys.platform.startswith('linux'):
                     await self._ensure_xvfb()
-                command, launch_env = await asyncio.to_thread(self._command, bot, data_dir)
-                runtime = launch_env.get('ELAINAQQ_HEADLESS_RUNTIME', '')
-                bot.launch_mode = runtime or 'qq-runtime'
-                command_qq = self._command_qq_path(command)
+                command, env, cwd, bot.launch_mode = await finish_in_thread(self._prepare_launch, copy.copy(bot), data_dir)
                 kwargs: dict[str, Any] = {
-                    'env': self._env(bot, data_dir, command, launch_env),
-                    'cwd': str(
-                        self._bridge_entry().parent if command_qq and sys.platform.startswith('linux') else command_qq.parent if command_qq else data_dir
-                    ),
+                    'env': env,
+                    'cwd': str(cwd),
                     'stdout': asyncio.subprocess.PIPE,
                     'stderr': asyncio.subprocess.STDOUT,
+                    'limit': 1024 * 1024,
                 }
                 if os.name == 'nt':
                     flags = getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)
@@ -917,6 +957,8 @@ class EmbeddedQQManager:
                 )
             except Exception as exc:
                 await self._stop_bridge(bot.bot_id)
+                if not any(item.process and item.process.returncode is None for item in self.bots.values()):
+                    await self._stop_xvfb()
                 bot.status, bot.error = 'error', public_text(exc)
                 await self._save_accounts()
                 log.error('内置 QQ 启动失败 [%s]: %s', bot.bot_id, public_text(exc), exc_info=True)
@@ -953,7 +995,7 @@ class EmbeddedQQManager:
         if process:
             self._stopping.add(bot_id)
             try:
-                data_dir = self._data_dir_path(bot.bot_id)
+                data_dir = await asyncio.to_thread(self._data_dir_path, bot.bot_id)
                 captured_pids = await asyncio.to_thread(self._process_tree_pids, process.pid, data_dir)
                 await self._terminate_process_tree(process, data_dir, captured_pids)
                 bot.process = None
@@ -979,32 +1021,34 @@ class EmbeddedQQManager:
 
     async def delete_bot(self, bot_id: str, cleanup_data: bool = False) -> bool:
         """删除一个内置 QQ 账号占位，并可选清理其独立登录目录。"""
-        bot = self.bots.get(bot_id)
-        if not bot:
-            return False
-        await self.stop(bot_id, disable=False)
-        data_dir = self._data_dir_path(bot.bot_id)
-        self.bots.pop(bot_id, None)
-        self._deleted_bot_ids.add(bot_id)
-        await self._save_deleted_accounts()
-        await self._save_accounts()
-        if cleanup_data and data_dir.exists():
-            base_raw = str(cfg.get('settings', 'embedded_qq.data_dir', 'data/qq') or 'data/qq')
-            base_dir = Path(base_raw)
-            if not base_dir.is_absolute():
-                base_dir = self._base_dir / base_dir
-            base_dir = base_dir.resolve()
-            if data_dir.parent != base_dir:
-                raise ValueError('账号数据目录不在内置 QQ 数据根目录内')
-            await asyncio.to_thread(shutil.rmtree, data_dir)
-        return True
+        async with self._lock:
+            bot = self.bots.get(bot_id)
+            if not bot:
+                return False
+            await self._stop_locked(bot_id, disable=False)
+            data_dir = await asyncio.to_thread(self._data_dir_path, bot.bot_id)
+            self.bots.pop(bot_id, None)
+            self._deleted_bot_ids.add(bot_id)
+            await self._save_deleted_accounts()
+            await self._save_accounts()
+            if cleanup_data and await asyncio.to_thread(data_dir.exists):
+                base_raw = str(cfg.get('settings', 'embedded_qq.data_dir', 'data/qq') or 'data/qq')
+                base_dir = Path(base_raw)
+                if not base_dir.is_absolute():
+                    base_dir = self._base_dir / base_dir
+                base_dir = await asyncio.to_thread(base_dir.resolve)
+                if data_dir.parent != base_dir:
+                    raise ValueError('账号数据目录不在内置 QQ 数据根目录内')
+                await finish_in_thread(shutil.rmtree, data_dir)
+            return True
 
     async def stop_all(self) -> None:
         await asyncio.gather(*(self.stop(bot_id, disable=False) for bot_id in list(self.bots)), return_exceptions=True)
         await self._stop_xvfb()
 
     async def stop_version(self, version_key: str) -> None:
-        targets = [bot.bot_id for bot in self.bots.values() if bot.qq_version_key == version_key]
+        default = await asyncio.to_thread(self._qq_manager.detect_platform)
+        targets = [bot.bot_id for bot in self.bots.values() if (bot.qq_version_key or default) == version_key]
         await asyncio.gather(*(self.stop(bot_id, disable=False) for bot_id in targets), return_exceptions=True)
 
     def _control_queue(
@@ -1332,7 +1376,9 @@ class EmbeddedQQManager:
             )
             if response['status'] == 'failed':
                 return response
-            message = response.get('data') if isinstance(response.get('data'), dict) else {}
+            message = response.get('data')
+            if not isinstance(message, dict):
+                return action_failed('消息详情无效，无法读取消息序号', 1400)
             sequence = str(message.get('real_seq') or message.get('message_seq') or '').strip()
         try:
             packet = build_group_todo_packet(params.get('group_id'), sequence, action)
@@ -1388,7 +1434,7 @@ class EmbeddedQQManager:
             return False
         if bot is not None:
             bot.last_seen = time.time()
-        self_id = str(payload.get('self_id') or bot.uin or bot_id)
+        self_id = str(payload.get('self_id') or (bot.uin if bot else '') or bot_id)
         if not self_id:
             return False
         self._red_packet_bot_aliases[self_id] = bot_id
@@ -1460,11 +1506,12 @@ class EmbeddedQQManager:
         """通知插件监听器；单个插件失败不影响统一 OneBot 事件分发。"""
         for name, callback in tuple(self._red_packet_listeners.items()):
             try:
-                result = callback(self_id, dict(packet))
-                if inspect.isawaitable(result):
-                    await result
+                await invoke_callback(callback, self_id, dict(packet))
             except asyncio.CancelledError:
-                raise
+                task = asyncio.current_task()
+                if task is None or task.cancelling():
+                    raise
+                log.warning('监听器的子任务已取消: %s', name)
             except Exception:  # noqa: BLE001 - 插件隔离
                 log.exception('红包监听器执行失败: %s', name)
 
@@ -1606,7 +1653,7 @@ class EmbeddedQQManager:
 
     async def _grab_via_agent(self, self_id: str, bill_no: str) -> dict[str, Any]:
         """Windows 注入模式：通过 qq-grab-agent 在 QQ 进程内领取。"""
-        if os.name != 'nt':
+        if sys.platform != 'win32':
             return {
                 'ok': False, 'amount': 0, 'err_code': -5,
                 'err_msg': '当前平台无注入模式，无法领取',
@@ -1658,6 +1705,8 @@ class EmbeddedQQManager:
                         'ok': False, 'amount': 0, 'err_code': -10,
                         'err_msg': f'agent 注入失败: {exc}',
                     }
+                if session is None:
+                    return {'ok': False, 'amount': 0, 'err_code': -12, 'err_msg': '会话不可用'}
                 self._grab_agent_sessions[target_pid] = session
         try:
             status = session.request({'op': 'status'}, timeout_seconds=10.0)
@@ -1676,7 +1725,8 @@ class EmbeddedQQManager:
         wallet_params = self._wallet_grab_params(str(packet.get('raw_wallet') or ''))
         # LiteLoader QQNT-Grab-RedBag 语义：
         group_id = str(packet.get('group_id') or '')
-        chat_type = int(packet.get('chat_type') if packet.get('chat_type') is not None else 2)
+        raw_chat_type = packet.get('chat_type')
+        chat_type = int(raw_chat_type if raw_chat_type is not None else 2)
         payload = {
             'op': 'grab',
             'pcBody': wallet_params.get('pcBody', '') or str(packet.get('url') or ''),
@@ -1750,10 +1800,8 @@ class EmbeddedQQManager:
         return result
 
     def _sync_qr_code(self, bot: EmbeddedBot) -> None:
-        if bot.status == 'online':
+        if bot.status != 'waiting_qr':
             bot.qr_code = bot.qr_url = ''
-            return
-        return
 
     def _unregister_bot_aliases(self, bot: EmbeddedBot, keep: str = '') -> None:
         """清理账号切换过程中遗留的临时 bot_id 或旧 QQ 注册。"""
@@ -1761,8 +1809,8 @@ class EmbeddedQQManager:
         aliases = {str(bot.bot_id or ''), str(bot.uin or '')}
         for alias in aliases:
             if alias and alias != keep:
-                self.app.adapter.unregister_local_bot(alias)
-        self.app.adapter.unregister_identity_alias(bot.bot_id)
+                self.app.adapter.unregister_local_bot(alias, owner=(Channel.EMBEDDED, bot.bot_id))
+        self.app.adapter.unregister_identity_alias(bot.bot_id, owner=(Channel.EMBEDDED, bot.bot_id))
 
     async def on_onebot_connected(self, bot_id: str, self_id: str) -> None:
         bot = self.bots.get(bot_id)
@@ -1771,7 +1819,7 @@ class EmbeddedQQManager:
         self_id = str(self_id or '').strip()
         self._unregister_bot_aliases(bot, self_id)
         bot.uin = str(self_id)
-        self.app.adapter.register_identity_alias(bot.bot_id, bot.uin)
+        self.app.adapter.register_identity_alias(bot.bot_id, bot.uin, owner=(Channel.EMBEDDED, bot.bot_id))
         bot.status = 'online'
         bot.enabled = True
         bot.error = ''
@@ -1800,10 +1848,10 @@ class EmbeddedQQManager:
             previous_uin = bot.uin
             incoming_uin = str(runtime.get('loginUin') or runtime.get('uin') or bot.uin)
             if previous_uin and incoming_uin and previous_uin != incoming_uin:
-                self.app.adapter.unregister_local_bot(previous_uin)
-                self.app.adapter.unregister_identity_alias(bot.bot_id)
+                self.app.adapter.unregister_local_bot(previous_uin, owner=(Channel.EMBEDDED, bot.bot_id))
+                self.app.adapter.unregister_identity_alias(bot.bot_id, owner=(Channel.EMBEDDED, bot.bot_id))
             if incoming_uin and incoming_uin != bot.bot_id:
-                self.app.adapter.unregister_local_bot(bot.bot_id)
+                self.app.adapter.unregister_local_bot(bot.bot_id, owner=(Channel.EMBEDDED, bot.bot_id))
             bot.status = str(runtime.get('status') or bot.status)
             if bot.status in {'logging_in', 'waiting_qr', 'authorizing', 'online'}:
                 bot.enabled = True
@@ -1811,18 +1859,14 @@ class EmbeddedQQManager:
             bot.nickname = str(runtime.get('nickname') or bot.nickname)
             if 'qrcodeBase64' in runtime or 'qrcode' in runtime:
                 qr_code = str(runtime.get('qrcodeBase64') or runtime.get('qrcode') or '')
-                if qr_code:
-                    bot.qr_code = qr_code
+                bot.qr_code = qr_code
             if 'qrcodeUrl' in runtime:
                 qr_url = str(runtime.get('qrcodeUrl') or '')
-                if qr_url:
-                    bot.qr_url = qr_url
+                bot.qr_url = qr_url
             bot.error = str(runtime.get('error') or '')
-            if bot.status == 'online':
-                bot.qr_code = bot.qr_url = ''
+            self._sync_qr_code(bot)
             if bot.uin and bot.status == 'online':
-                self.app.adapter.register_identity_alias(bot.bot_id, bot.uin)
-                from core.protocols.onebot.contract import Channel
+                self.app.adapter.register_identity_alias(bot.bot_id, bot.uin, owner=(Channel.EMBEDDED, bot.bot_id))
 
                 self.app.adapter.register_local_bot(
                     bot.uin,
@@ -1831,18 +1875,20 @@ class EmbeddedQQManager:
                         action,
                         params,
                     ),
-                    channel=Channel.EMBEDDED,
+                    channel=Channel.EMBEDDED, owner=(Channel.EMBEDDED, bot.bot_id),
                 )
-            elif bot.uin and bot.status in {'offline', 'error'}:
+            elif bot.status != 'online':
                 self._unregister_bot_aliases(bot)
             await self._save_accounts()
 
         event = payload.get('event')
         if not isinstance(event, dict):
             return True
-        from core.protocols.onebot.contract import Channel
+        reported = event.get('self_id') or event.get('selfId') or event.get('selfUin')
+        if bot.uin and reported and str(reported) not in {bot.uin, bot.bot_id}:
+            return False
 
-        # 内置 QQ 的运行时桥接与注入 Hook 共用同一条事件管线；渠道标识
+        # 内置 QQ 与现有进程共用事件管线，保留接入渠道。
         source = Channel.EMBEDDED
         if event.get('_source') == Channel.INJECTED:
             source = Channel.INJECTED
@@ -1863,7 +1909,7 @@ class EmbeddedQQManager:
                     return
                 before = await asyncio.to_thread(self._process_memory_usage, process.pid)
                 target = self.rss_target_mb * 1024 * 1024
-                swap = psutil.swap_memory()
+                swap = await asyncio.to_thread(psutil.swap_memory)
                 required = max(before['rss'] - target, 64 * 1024 * 1024)
                 use_swap = bool(
                     self.swap_reclaim
@@ -1939,18 +1985,28 @@ class EmbeddedQQManager:
         crash_summary: list[str] = []
         error_summary: list[str] = []
         try:
-            async for raw in process.stdout:
+            while True:
+                try:
+                    raw = await process.stdout.readline()
+                except ValueError:
+                    # asyncio 已丢弃超过缓冲上限的单行，继续排空管道以免子进程阻塞。
+                    log.debug('QQ 输出单行过长，已跳过')
+                    continue
+                if not raw:
+                    break
                 line = public_text(raw.decode('utf-8', 'replace').rstrip())
-                if not line or bot.bot_id in self._stopping:
+                if not line or bot.bot_id in self._stopping or bot.process is not process:
                     continue
                 if '二维码解码URL:' in line:
-                    bot.qr_url = line.split('二维码解码URL:', 1)[1].strip()
-                    bot.status = 'waiting_qr'
-                    self._sync_qr_code(bot)
-                    await self._save_accounts()
+                    if bot.status in {'starting', 'logging_in', 'waiting_qr'}:
+                        bot.qr_url = line.split('二维码解码URL:', 1)[1].strip()
+                        bot.status = 'waiting_qr'
+                        await self._save_accounts()
+                    continue
                 elif '二维码已保存到' in line:
                     self._sync_qr_code(bot)
                     await self._save_accounts()
+                    continue
                 if self._crash_dump_start(line):
                     suppress_crash_dump = True
                     if 'FATAL:' in line or '[BuglyService.cpp][buglySignalHandler]' in line:
@@ -1987,42 +2043,51 @@ class EmbeddedQQManager:
         finally:
             with contextlib.suppress(Exception):
                 await process.wait()
-            was_stopping = bot.bot_id in self._stopping
             if bot.process is process:
+                was_stopping = bot.bot_id in self._stopping
                 bot.process = None
+                bot.qr_code = bot.qr_url = ''
                 self._unregister_bot_aliases(bot)
                 self._cancel_control_commands(bot.bot_id, 'QQ 进程已退出')
-                if bot.status not in ('offline', 'error'):
+                if bot.status != 'error':
                     bot.status = 'offline'
-                await self._save_accounts()
-            await self._stop_bridge(bot.bot_id)
-            if not was_stopping and process.returncode not in (None, 0):
-                detail = ' | '.join(crash_summary if crash_reported else error_summary)
-                detail = detail or '未输出 native 崩溃详情'
-                log.warning(
-                    'QQ 无头进程已退出 [%s]，退出码: %s，%s',
-                    bot.bot_id,
-                    process.returncode,
-                    detail,
-                )
-            if not was_stopping and bot.enabled and process.returncode not in (None, 0):
-                bot.status = 'error'
-                detail = ' | '.join(crash_summary if crash_reported else error_summary)
-                bot.error = f'QQ 无头进程退出，退出码: {process.returncode}'
-                if detail:
-                    bot.error += f'（{detail}）'
+                if not was_stopping and bot.enabled and process.returncode not in (None, 0):
+                    detail = ' | '.join(crash_summary if crash_reported else error_summary)
+                    bot.status = 'error'
+                    bot.error = f'QQ 进程退出，退出码 {process.returncode}'
+                    if detail:
+                        bot.error += f'（{detail}）'
+                    log.warning('[%s] %s', bot.bot_id, bot.error)
+                await self._stop_bridge(bot.bot_id)
                 await self._save_accounts()
 
     def list_bots(self) -> list[dict[str, Any]]:
-        result = []
+        return self._describe_bots(self._bot_snapshots())
+
+    async def list_bots_async(self) -> list[dict[str, Any]]:
+        """连接和账号在主循环上取快照，版本探测与进程统计在工作线程完成。"""
+        async with self._snapshot_lock:
+            return await finish_in_thread(self._describe_bots, self._bot_snapshots())
+
+    def _bot_snapshots(self) -> list[tuple[EmbeddedBot, bool, bool]]:
+        snapshots = []
         for bot in self.bots.values():
-            version_info = QQ_VERSIONS.get(bot.qq_version_key, {})
             self._sync_qr_code(bot)
-            memory = self._memory_snapshot(bot)
             running = bool(bot.process and bot.process.returncode is None)
-            connected = bool(bot.uin and (bot.uin in self.app.adapter.local_actions or self.app.adapter.get_bot_ws(bot.uin) is not None))
-            if connected and bot.status != 'online':
-                bot.status = 'online'
+            connected = bool(bot.uin and bot.status == 'online' and (
+                self.app.adapter.has_local_route(bot.uin, (Channel.EMBEDDED, bot.bot_id))
+                or self.app.adapter.get_bot_ws(bot.uin) is not None
+            ))
+            snapshots.append((copy.copy(bot), running, connected))
+        return snapshots
+
+    def _describe_bots(self, snapshots: list[tuple[EmbeddedBot, bool, bool]]) -> list[dict[str, Any]]:
+        result = []
+        for bot, running, connected in snapshots:
+            version_key = bot.qq_version_key or self._qq_manager.detect_platform()
+            version_info = QQ_VERSIONS.get(version_key, {}) if version_key else {}
+            memory = self._memory_snapshot(bot)
+            executable = self._find_qq_path(bot)
             enabled = bool(bot.enabled or running or bot.status in ('logging_in', 'waiting_qr', 'authorizing', 'online'))
             result.append(
                 {
@@ -2040,11 +2105,13 @@ class EmbeddedQQManager:
                     'pid': bot.process.pid if running and bot.process is not None else None,
                     'runtime_mode': bot.launch_mode,
                     'qq_version_key': bot.qq_version_key,
-                    'qq_version': version_info.get('version', ''),
+                    'channel': Channel.EMBEDDED,
+                    'self_id': bot.uin or bot.bot_id,
+                    'qq_version': (self._qq_manager.client_version(executable, version_info.get('platform', '')) if executable else '') or version_info.get('version', ''),
                     'qq_version_label': version_info.get('label', ''),
-                    'qq_path': str(self._find_qq_path(bot) or ''),
+                    'qq_path': str(executable or ''),
                     'force_quick_login': bot.force_quick_login,
-                    'qq_installed': bool(self._find_qq_path(bot)),
+                    'qq_installed': bool(executable),
                     'connection_type': '内置 HookQQ' if self.hookqq_mode else '内置 QQ',
                     'avatar': f'https://q1.qlogo.cn/g?b=qq&nk={bot.uin}&s=100' if bot.uin else '',
                     **memory,

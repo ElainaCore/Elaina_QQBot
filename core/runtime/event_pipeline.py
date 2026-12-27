@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import time
 from collections import OrderedDict
-from typing import Any
 
+from core.foundation.logging import SYSTEM, get_logger
 from core.protocols.onebot.adapter import OneBotAdapter
 from core.protocols.onebot.contract import event_deduplication_key, event_ordering_key
 from core.runtime.event_dispatcher import EventDispatcher
+
+log = get_logger(SYSTEM, '事件管线')
 
 
 class EventPipeline:
@@ -29,13 +31,18 @@ class EventPipeline:
         self._recent: OrderedDict[tuple[str, ...], float] = OrderedDict()
         self._dropped_duplicates = 0
         self._accepted = 0
-        self._rejected = 0
+        self._invalid = 0
+        self._overloaded = 0
+        self._closing = False
+        self._next_warning = 0.0
 
     @property
     def stats(self) -> dict[str, int]:
         return {
             'accepted': self._accepted,
-            'rejected': self._rejected,
+            'rejected': self._invalid + self._overloaded,
+            'invalid': self._invalid,
+            'overloaded': self._overloaded,
             'duplicates': self._dropped_duplicates,
             'pending': self._dispatcher.pending_count,
         }
@@ -47,49 +54,45 @@ class EventPipeline:
         *,
         source: str = '',
     ) -> bool:
+        if self._closing:
+            return False
         event = self._adapter.parse_event(payload, default_self_id, source)
         if event is None:
-            self._rejected += 1
+            self._invalid += 1
             return False
-        if self._is_duplicate(event):
+        key = event_deduplication_key(event) if self._dedup_ttl > 0 else None
+        now = time.monotonic()
+        if key is not None and self._is_duplicate(key, now):
             self._dropped_duplicates += 1
             return True
         accepted = await self._dispatcher.submit(event_ordering_key(event), event)
         if accepted:
             self._accepted += 1
-            self._remember(event)
+            if key is not None:
+                self._recent[key] = now
+                if len(self._recent) > self._dedup_limit:
+                    self._recent.popitem(last=False)
         else:
-            self._rejected += 1
+            self._overloaded += 1
+            if now >= self._next_warning:
+                self._next_warning = now + 10
+                log.warning('事件队列已满，累计拒绝 %d 条事件', self._overloaded)
         return accepted
 
-    def _is_duplicate(self, event: Any) -> bool:
-        key = event_deduplication_key(event)
-        if key is None or self._dedup_ttl <= 0:
-            return False
-        now = time.monotonic()
-        # 只在访问路径清理过期项，避免每条事件创建后台任务。
+    def _is_duplicate(self, key: tuple[str, ...], now: float) -> bool:
+        # 按首次接收时间淘汰。重复上报不能改变顺序或延长有效期。
         while self._recent:
-            first_key, first_seen = next(iter(self._recent.items()))
+            first_seen = next(iter(self._recent.values()))
             if now - first_seen <= self._dedup_ttl:
                 break
-            self._recent.pop(first_key, None)
-        previous = self._recent.get(key)
-        if previous is not None and now - previous <= self._dedup_ttl:
-            self._recent.move_to_end(key)
-            return True
-        return False
-
-    def _remember(self, event: Any) -> None:
-        key = event_deduplication_key(event)
-        if key is None or self._dedup_ttl <= 0:
-            return
-        now = time.monotonic()
-        self._recent[key] = now
-        self._recent.move_to_end(key)
-        while len(self._recent) > self._dedup_limit:
             self._recent.popitem(last=False)
+        return key in self._recent
+
+    def stop_accepting(self) -> None:
+        self._closing = True
 
     async def shutdown(self) -> None:
+        self.stop_accepting()
         self._recent.clear()
         await self._dispatcher.shutdown()
 

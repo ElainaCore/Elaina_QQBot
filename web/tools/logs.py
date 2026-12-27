@@ -1,5 +1,6 @@
 """日志查询 — 最近日志 / 分页 / 登录日志 (异步架构)"""
 
+import asyncio
 import contextlib
 import json
 
@@ -7,7 +8,7 @@ from aiohttp import web
 
 import web.auth as auth
 from core.protocols.onebot.event_labels import event_label
-from web.protocol import json_body
+from web.protocol import api_response, json_body, ok
 from web.tools import _common
 
 _RECENT_LIMIT = 200
@@ -44,15 +45,23 @@ def _transform_generic_rows(rows: list) -> list:
     return result
 
 
+def _json_object(value) -> dict:
+    if isinstance(value, dict):
+        return value
+    if value:
+        with contextlib.suppress(TypeError, ValueError):
+            parsed = json.loads(value)
+            if isinstance(parsed, dict):
+                return parsed
+    return {}
+
+
 def _transform_message_rows(rows: list, bot_qq: str = '') -> list:
     """将 DB 行转换为前端 Logs.vue 期望的字段格式"""
     result = []
     for r in rows:
         extra = r.get('extra', '')
-        extra_data = {}
-        if isinstance(extra, str) and extra not in ('', 'send', 'recalled'):
-            with contextlib.suppress(TypeError, ValueError):
-                extra_data = json.loads(extra) or {}
+        extra_data = _json_object(extra) if extra not in ('', 'send', 'recalled') else {}
         direction = 'send' if extra == 'send' or extra_data.get('direction') == 'send' else 'receive'
         bot_id = str(r.get('source', '') or bot_qq)
         user_id = str(r.get('user_id', '') or '')
@@ -91,12 +100,8 @@ def _transform_lifecycle_rows(rows: list, bot_qq: str = '') -> list:
     for r in rows:
         event_type = r.get('message_type', '')
         raw_data = r.get('raw_data', '')
-        sub_type = ''
-        raw_payload = {}
-        if raw_data:
-            with contextlib.suppress(TypeError, ValueError):
-                raw_payload = json.loads(raw_data) or {}
-                sub_type = str(raw_payload.get('sub_type') or '')
+        raw_payload = _json_object(raw_data)
+        sub_type = str(raw_payload.get('sub_type') or '')
         user_id = str(r.get('user_id', '') or raw_payload.get('user_id') or '')
         group_id = str(r.get('group_id', '') or raw_payload.get('group_id') or '')
         event_bot = str(r.get('source', '') or raw_payload.get('self_id') or bot_qq)
@@ -124,19 +129,26 @@ async def handle_recent_logs(request: web.Request):
         bot_ids = [_common.primary_bot_qq()]
     msg_rows, lc_rows = [], []
     for bot_qq in bot_ids:
-        msg_rows.extend(await _query_recent('message', bot_qq=bot_qq))
-        lc_rows.extend(await _query_recent('lifecycle', bot_qq=bot_qq))
+        messages, events = await asyncio.gather(_query_recent('message', bot_qq), _query_recent('lifecycle', bot_qq))
+        msg_rows.extend(messages)
+        lc_rows.extend(events)
+    framework, errors = await asyncio.gather(_query_recent('framework'), _query_recent('error'))
+    fallback_bot = requested or (bot_ids[0] if len(bot_ids) == 1 else '')
+    return await asyncio.to_thread(_recent_response, msg_rows, lc_rows, framework, errors, fallback_bot)
+
+
+def _recent_response(msg_rows, lc_rows, framework, errors, fallback_bot):
     msg_rows.sort(key=lambda row: row.get('timestamp', ''))
     lc_rows.sort(key=lambda row: row.get('timestamp', ''))
-    fallback_bot = requested or (bot_ids[0] if len(bot_ids) == 1 else '')
-    payload = {
-        'success': True,
-        'message': _transform_message_rows(msg_rows, fallback_bot),
-        'framework': _transform_generic_rows(await _query_recent('framework')),
-        'error': _transform_generic_rows(await _query_recent('error')),
-        'lifecycle': _transform_lifecycle_rows(lc_rows, fallback_bot),
-    }
-    return web.json_response(payload)
+    return api_response(
+        {
+            'success': True,
+            'message': _transform_message_rows(msg_rows, fallback_bot),
+            'framework': _transform_generic_rows(framework),
+            'error': _transform_generic_rows(errors),
+            'lifecycle': _transform_lifecycle_rows(lc_rows, fallback_bot),
+        }
+    )
 
 
 async def handle_get_logs(request: web.Request):
@@ -159,52 +171,46 @@ async def handle_get_logs(request: web.Request):
     offset = (page - 1) * page_size
 
     requested = str(request.query.get('bot_qq') or '')
-    bot_ids = [requested] if requested else _common.bot_ids()
     if log_type in ('message', 'lifecycle'):
-        if not bot_ids:
-            bot_ids = [_common.primary_bot_qq()]
-        # 多分库合并排序无法直接 LIMIT，但单库可先截断到 offset+page_size，
-        # 避免把整张消息表读进内存。
-        fetch_limit = offset + page_size
-        rows = []
-        for bot_qq in bot_ids:
-            rows.extend(await _common.query_log(
-                log_type,
-                f'SELECT * FROM log ORDER BY id DESC LIMIT {fetch_limit}',
-                bot_qq=bot_qq,
-            ))
-        rows.sort(key=lambda row: (row.get('timestamp', ''), row.get('id', 0)), reverse=True)
-        total = len(rows) if len(rows) < fetch_limit else max(fetch_limit, offset + page_size)
-        rows = rows[offset : offset + page_size]
+        bot_ids = [requested] if requested else _common.bot_ids() or [_common.primary_bot_qq()]
+        accounts = [_common.resolve_bot_qq(bot_qq) for bot_qq in bot_ids]
+        service = _common.log_service()
+        rows, total = await service.query_page(log_type, accounts, offset, page_size) if service else ([], 0)
     else:
         rows = await _common.query_log(
             log_type,
             f'SELECT * FROM log ORDER BY id DESC LIMIT {page_size} OFFSET {offset}',
         )
-        total_rows = await _common.query_log(log_type, 'SELECT MAX(id) AS cnt FROM log')
+        total_rows = await _common.query_log(log_type, 'SELECT COUNT(*) AS cnt FROM log')
         total = (total_rows[0].get('cnt') or 0) if total_rows else 0
+    return await asyncio.to_thread(_logs_response, log_type, rows, requested, total, page, page_size)
+
+
+def _logs_response(log_type, rows, requested, total, page, page_size):
     if log_type == 'message':
         rows = _transform_message_rows(rows, requested)
     elif log_type == 'lifecycle':
         rows = _transform_lifecycle_rows(rows, requested)
     else:
         rows = _transform_generic_rows(rows)
-    return web.json_response(
-        {
-            'logs': rows,
-            'total': total,
-            'page': page,
-            'page_size': page_size,
-            'total_pages': (total + page_size - 1) // page_size if page_size else 0,
-        }
+    return ok(
+        logs=rows,
+        total=total,
+        page=page,
+        page_size=page_size,
+        total_pages=(total + page_size - 1) // page_size,
     )
 
 
 async def handle_get_login_logs(request: web.Request):
-    logs = auth.get_login_logs()
+    return await asyncio.to_thread(_login_logs_response, auth.ip_access_data.copy())
+
+
+def _login_logs_response(snapshot):
+    logs = auth.get_login_logs(snapshot)
     total = len(logs)
     banned = sum(1 for e in logs if e.get('is_banned'))
-    return web.json_response(
+    return api_response(
         {
             'success': True,
             'data': logs,

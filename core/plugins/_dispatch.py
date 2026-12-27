@@ -4,9 +4,11 @@ import asyncio
 import time
 from typing import Any
 
-from core.foundation.logging import PLUGIN, get_logger, report_error
+from core.foundation.logging import PLUGIN, get_logger, report_error_async
+from core.foundation.tasks import invoke_callback
 from core.plugins.context import plugin_scope
 from core.protocols.onebot.api import api_call_source
+from core.protocols.onebot.contract import event_conversation, event_dispatch_type
 
 log = get_logger(PLUGIN, '管理器')
 _MAX_COOLDOWN_ENTRIES = 8192
@@ -16,10 +18,17 @@ _SLOW_HANDLER_SECONDS = 1.0
 
 async def _await_with_budget(awaitable, timeout) -> Any:
     seconds = _DEFAULT_HANDLER_TIMEOUT if timeout is None else float(timeout)
-    if seconds <= 0:
-        return await awaitable
-    async with asyncio.timeout(seconds):
-        return await awaitable
+    try:
+        if seconds <= 0:
+            return await awaitable
+        async with asyncio.timeout(seconds):
+            return await awaitable
+    except asyncio.CancelledError as error:
+        task = asyncio.current_task()
+        if task is None or task.cancelling():
+            raise
+        # 单个插件等待的子任务被取消，后续插件仍可处理该事件。
+        raise RuntimeError('插件回调的子任务已取消') from error
 
 
 class _DispatchMixin:
@@ -28,11 +37,7 @@ class _DispatchMixin:
     _all_handlers: list[dict[str, Any]]
     _all_interceptors: list[dict[str, Any]]
     _all_handler_filters: list[dict[str, Any]]
-    _msg_handlers: list[dict[str, Any]]
-    _msg_handler_stages: dict[tuple[str, bool], tuple[dict[str, Any], ...]]
-    _generic_handlers: list[dict[str, Any]]
-    _typed_handlers: dict[str, list[dict[str, Any]]]
-    _event_handlers: dict[str, list[dict[str, Any]]]
+    _event_handlers: dict[str, tuple[dict[str, Any], ...]]
     _cooldowns: dict[tuple[str, ...], tuple[float, float]]
     _last_cooldown_cleanup: float
 
@@ -51,43 +56,17 @@ class _DispatchMixin:
         self._all_handlers = sorted(self._all_handlers, key=lambda h: -h['priority'])
         self._all_interceptors = sorted(self._all_interceptors, key=lambda i: -i['priority'])
 
-        msg, generic, typed = [], [], {}
-        for h in self._all_handlers:
-            event_types = h['event_types']
-            if not event_types:
-                msg.append(h)
-                continue
-            if 'message' in event_types or 'message_sent' in event_types:
-                msg.append(h)
-            for et in event_types:
-                if et not in {'message', 'message_sent'}:
-                    typed.setdefault(et, []).append(h)
-        self._msg_handlers = msg
-        stages: dict[tuple[str, bool], list[dict[str, Any]]] = {
-            ('message', False): [],
-            ('message', True): [],
-            ('message_sent', False): [],
-            ('message_sent', True): [],
-        }
-        for handler in msg:
-            event_types = handler.get('event_types')
-            post_types = []
-            if not event_types or 'message' in event_types:
-                post_types.append('message')
-            if event_types and 'message_sent' in event_types:
-                post_types.append('message_sent')
-            fallback = handler.get('fallback', False)
-            fallback_stages = (False, True) if callable(fallback) else (bool(fallback),)
-            for post_type in post_types:
-                for fallback_stage in fallback_stages:
-                    stages[(post_type, fallback_stage)].append(handler)
-        self._msg_handler_stages = {
-            key: tuple(handlers)
-            for key, handlers in stages.items()
-        }
-        self._generic_handlers = generic
-        self._typed_handlers = typed
-        self._event_handlers = {event_type: sorted((*generic, *handlers), key=lambda item: -item['priority']) for event_type, handlers in typed.items()}
+        # 消息默认只匹配接收事件。精确通知子类型兼容已有的大类订阅。
+        buckets: dict[str, list[dict]] = {}
+        for handler in self._all_handlers:
+            for kind in handler['event_types'] or ('message',):
+                buckets.setdefault(kind, []).append(handler)
+        self._event_handlers = {}
+        for kind, handlers in buckets.items():
+            if kind.startswith(('notice.', 'request.')) and kind.count('.') == 2:
+                parent = kind.rsplit('.', 1)[0]
+                handlers = [h for h in self._all_handlers if h['event_types'] and (kind in h['event_types'] or parent in h['event_types'])]
+            self._event_handlers[kind] = tuple(handlers)
 
     def _is_cooling_down(self, handler, event) -> bool:
         """检查并更新按机器人、会话和用户隔离的冷却状态。"""
@@ -98,8 +77,7 @@ class _DispatchMixin:
             handler.get('_plugin', ''),
             handler['name'],
             str(getattr(event, 'self_id', '') or ''),
-            str(getattr(event, 'message_type', '') or ''),
-            str(getattr(event, 'group_id', '') or ''),
+            *event_conversation(event),
             str(getattr(event, 'user_id', '') or ''),
         )
         now = time.monotonic()
@@ -134,17 +112,14 @@ class _DispatchMixin:
                     blocked = True
                     break
             except TimeoutError:
-                report_error(PLUGIN, item.get('_plugin', '?'), '处理器过滤器超时')
+                await report_error_async(PLUGIN, item.get('_plugin', '?'), '处理器过滤器超时')
             except Exception as exc:
-                report_error(PLUGIN, item.get('_plugin', '?'), exc)
+                await report_error_async(PLUGIN, item.get('_plugin', '?'), exc)
         cache[target_plugin] = blocked
         return blocked
 
     async def dispatch(self, event) -> bool:
         """异步分发事件到匹配的处理器, 返回是否命中"""
-        content = event.content
-        post_type = event.post_type
-
         # 拦截器
         for ic in self._all_interceptors:
             allowed = ic.get('_allowed_bots')
@@ -156,90 +131,72 @@ class _DispatchMixin:
                 if r is True:
                     return True
             except TimeoutError:
-                report_error(PLUGIN, ic.get('_plugin', '?'), '事件拦截器超时')
+                await report_error_async(PLUGIN, ic.get('_plugin', '?'), '事件拦截器超时')
             except Exception as e:
-                report_error(PLUGIN, ic.get('_plugin', '?'), e)
+                await report_error_async(PLUGIN, ic.get('_plugin', '?'), e)
 
-        # 消息事件：普通处理器先匹配原文和斜杠兼容文本，均未命中后才运行兜底处理器。
-        if post_type in {'message', 'message_sent'}:
-            filter_cache: dict[str, bool] = {}
-            if await self._match_message_handlers(event, content, filter_cache, fallback_stage=False):
-                return True
-            alternative = content[1:] if content.startswith('/') else f'/{content}'
-            if alternative != content and await self._match_message_handlers(
-                event, alternative, filter_cache, fallback_stage=False
-            ):
-                return True
-            return await self._match_message_handlers(
-                event, content, filter_cache, fallback_stage=True
-            )
+        post_type = event.post_type
+        message = post_type in ('message', 'message_sent')
+        kind = event_dispatch_type(post_type, getattr(event, f'{post_type}_type', '')) if not message else post_type
+        sub_type = getattr(event, 'sub_type', '') if post_type in ('notice', 'request') else ''
+        subtype = f'{kind}.{sub_type}' if sub_type else kind
+        candidates = self._event_handlers.get(subtype) or self._event_handlers.get(kind)
+        if not candidates:
+            return False
 
-        # 通知/请求/元事件 — 候选 = 通用桶 + 该事件类型桶, 按优先级合并
-        else:
-            event_type = post_type
-            if hasattr(event, 'notice_type'):
-                event_type = f'notice.{event.notice_type}'
-            elif hasattr(event, 'request_type'):
-                event_type = f'request.{event.request_type}'
-            elif hasattr(event, 'meta_event_type'):
-                event_type = f'meta_event.{event.meta_event_type}'
-
-            candidates = self._event_handlers.get(event_type, self._generic_handlers)
-
-            matched = []
-            filter_cache = {}
-            for h in candidates:
-                allowed = h.get('_allowed_bots')
-                if not self._allows_bot(allowed, str(getattr(event, 'self_id', '') or '')):
-                    continue
-                # 非消息事件同样允许通过正则模式筛选。
-                m = h['compiled'].search(content or event_type)
-                if not m:
-                    continue
-                if await self._is_handler_filtered(h, event, filter_cache):
-                    continue
-                matched.append((h, m))
-                if h.get('block', False):  # 仅显式启用拦截时终止后续匹配。
-                    break
-            if not matched:
-                return False
-            await self._run_chain(matched, event)
-            return True
-
-    async def _match_message_handlers(self, event, content, filter_cache, *, fallback_stage):
-        """匹配一个消息阶段；宽泛兜底不会阻止后续斜杠兼容指令。"""
-        matched = []
-        self_id = str(getattr(event, 'self_id', '') or '')
-        post_type = str(getattr(event, 'post_type', '') or '')
-        is_group = event.is_group
-        is_private = event.is_private
-        candidates = self._msg_handler_stages.get((post_type, fallback_stage), ())
+        # 每个候选只检查一次权限和动态兜底条件。拦截器可改写匹配文本。
+        content = event.content
+        self_id = str(event.self_id or '')
+        filter_cache: dict[str, bool] = {}
+        retry, fallbacks = [], []
+        matched: list[tuple[dict, Any]] = []
         for h in candidates:
-            if callable(h.get('fallback')) and _fallback_enabled(h, event) != fallback_stage:
+            if not self._allows_bot(h.get('_allowed_bots'), self_id):
                 continue
-            allowed = h.get('_allowed_bots')
-            if not self._allows_bot(allowed, self_id):
-                continue
-            if h['group_only'] and not is_group:
-                continue
-            if h['private_only'] and not is_private:
+            if h['group_only'] and not event.is_group or h['private_only'] and not event.is_private:
                 continue
             if h['owner_only'] and not self._is_owner(event):
                 continue
-            match = h['compiled'].search(content)
+            # 为已有 notice.notify 正则保留原文，仅精确订阅者匹配 notice.notify.poke。
+            text = content if message or content else (kind if kind in h['event_types'] else subtype)
+            if await _fallback_enabled(h, event):
+                if not matched:
+                    fallbacks.append((h, text))
+                continue
+            match = h['compiled'].search(text)
             if not match:
+                if message and not matched:
+                    retry.append(h)
                 continue
-            if await self._is_handler_filtered(h, event, filter_cache):
-                continue
-            if self._is_cooling_down(h, event):
-                continue
-            matched.append((h, match))
-            if h.get('block', False):
-                break
+            if await self._accept_match(h, event, filter_cache):
+                matched.append((h, match))
+                if h.get('block'):
+                    break
+
+        if not matched and retry:
+            alt = content[1:] if content.startswith('/') else '/' + content
+            matched = await self._match_again(((h, alt) for h in retry), event, filter_cache)
+        if not matched and fallbacks:
+            matched = await self._match_again(fallbacks, event, filter_cache)
         if not matched:
             return False
         await self._run_chain(matched, event)
         return True
+
+    async def _accept_match(self, handler, event, cache):
+        if self._all_handler_filters and await self._is_handler_filtered(handler, event, cache):
+            return False
+        return not self._is_cooling_down(handler, event)
+
+    async def _match_again(self, candidates, event, cache):
+        matched = []
+        for handler, text in candidates:
+            match = handler['compiled'].search(text)
+            if match and await self._accept_match(handler, event, cache):
+                matched.append((handler, match))
+                if handler.get('block'):
+                    break
+        return matched
 
     async def _run_chain(self, matched, event):
         """顺序执行命中的处理器链 (回复顺序与 priority 一致)"""
@@ -256,9 +213,9 @@ class _DispatchMixin:
             with plugin_scope(h['_context']), api_call_source(h.get('_plugin', ''), event):
                 await _await_with_budget(fn(event, match), timeout)
         except TimeoutError:
-            report_error(PLUGIN, plugin_name, f'处理器 [{h["name"]}] 超时({timeout:g}s)')
+            await report_error_async(PLUGIN, plugin_name, f'处理器 [{h["name"]}] 超时({timeout:g}s)')
         except Exception as e:
-            report_error(
+            await report_error_async(
                 PLUGIN,
                 plugin_name,
                 e,
@@ -275,13 +232,17 @@ class _DispatchMixin:
                 log.warning('插件处理器 [%s/%s] 执行 %.3f 秒', h.get('_plugin', '?'), h['name'], elapsed)
 
 
-def _fallback_enabled(handler, event) -> bool:
+async def _fallback_enabled(handler, event) -> bool:
     """解析静态或按事件动态计算的兜底开关。"""
     value = handler.get('fallback', False)
     if not callable(value):
         return bool(value)
+
     try:
-        return bool(value(event))
+        with plugin_scope(handler['_context']), api_call_source(handler.get('_plugin', ''), event):
+            return bool(await _await_with_budget(invoke_callback(value, event), handler.get('timeout')))
+    except TimeoutError:
+        await report_error_async(PLUGIN, handler.get('_plugin', '?'), '兜底条件判定超时')
     except Exception as exc:
-        report_error(PLUGIN, handler.get('_plugin', '?'), exc)
-        return True
+        await report_error_async(PLUGIN, handler.get('_plugin', '?'), exc)
+    return True

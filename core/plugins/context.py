@@ -4,30 +4,47 @@ from __future__ import annotations
 
 import contextvars
 import os
+from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
+from types import ModuleType
 
-from core.foundation.logging import PLUGIN, get_logger
+from core.foundation.context import BaseContext
+from core.foundation.logging import PLUGIN
+from core.protocols.onebot.context import api_call_source, current_self_id
 
 
-class PluginContext:
+class PluginContext(BaseContext):
     """单个插件拥有的路径和服务。"""
 
-    __slots__ = ('name', 'plugin_dir', 'data_dir', 'log')
+    __slots__ = ('_manager',)
 
-    def __init__(self, name: str, plugin_dir: str):
-        self.name = name
-        self.plugin_dir = os.path.abspath(plugin_dir)
-        self.data_dir = os.path.join(self.plugin_dir, 'data')
-        self.log = get_logger(PLUGIN, name)
+    def __init__(self, name: str, plugin_dir: str, manager=None):
+        super().__init__(name, os.path.abspath(plugin_dir), PLUGIN, getattr(manager, '_hook_manager', None), staged=manager is not None)
+        self._manager = manager
 
-    async def prepare(self) -> None:
-        from core.services.files import ensure_dir
+    @property
+    def plugin_dir(self) -> str:
+        return self._root_dir
 
-        await ensure_dir(self.data_dir)
+    def _bind_hook(self, callback):
+        if self._manager is None:
+            return callback
+        from core.plugins._loader import _submodule_key
 
-    def get_data_path(self, filename: str) -> str:
-        return os.path.join(self.data_dir, filename)
+        file_name = _submodule_key(callback, self.name).removeprefix(f'{self.name}/')
+
+        async def invoke(*args, **kwargs):
+            data = args[0] if args else kwargs.get('data', kwargs)
+            event = data.get('event') if isinstance(data, dict) else data
+            # 原始路由和改写后的事件都必须在插件允许的账号内。
+            identities = (current_self_id(), getattr(event, 'self_id', None), data.get('self_id') if isinstance(data, dict) else None, kwargs.get('self_id'))
+            if not self._manager._allows_hook(self, file_name, identities):
+                return data
+            with plugin_scope(self), api_call_source(self.name, event):
+                return await callback(*args, **kwargs)
+
+        return invoke
 
     def get_resource_path(self, filename: str) -> str:
         return os.path.join(self.plugin_dir, filename)
@@ -81,20 +98,22 @@ class PluginInfo:
         'error',
         'ctx',
         'meta',
+        'mtimes',
     )
 
-    def __init__(self, name: str, plugin_dir: str):
+    def __init__(self, name: str, plugin_dir: str, ctx: PluginContext):
         self.name = name
         self.plugin_dir = plugin_dir
-        self.module = None
-        self.handlers = []
-        self.on_load_funcs = []
-        self.on_unload_funcs = []
-        self.interceptors = []
-        self.handler_filters = []
-        self.api_interceptors = []
+        self.module: ModuleType | None = None
+        self.handlers: list[dict] = []
+        self.on_load_funcs: list[Callable] = []
+        self.on_unload_funcs: list[Callable] = []
+        self.interceptors: list[dict] = []
+        self.handler_filters: list[dict] = []
+        self.api_interceptors: list[dict] = []
         self.enabled = True
         self.load_time = 0.0
         self.error = None
-        self.ctx = None
-        self.meta = {}
+        self.ctx = ctx
+        self.meta: dict[str, str] = {}
+        self.mtimes: dict[str, tuple[int, int]] = {}

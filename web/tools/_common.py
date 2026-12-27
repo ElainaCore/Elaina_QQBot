@@ -1,6 +1,9 @@
 """工具模块共享辅助"""
 
+import asyncio
 import time
+
+from core.foundation.tasks import finish_before_cancel, finish_in_thread
 
 _app = None
 _base_dir = ''
@@ -21,12 +24,33 @@ def base_dir():
     return _base_dir
 
 
+async def create_temporary(create, cleanup, *args):
+    """创建上传临时资源。若在取得返回值前被取消，也要回收已创建的资源。"""
+    worker = asyncio.create_task(asyncio.to_thread(create, *args))
+    try:
+        return await finish_before_cancel(worker)
+    except asyncio.CancelledError:
+        if not worker.cancelled() and worker.exception() is None:
+            await finish_in_thread(cleanup, worker.result())
+        raise
+
+
 def adapter():
     return getattr(_app, 'adapter', None) if _app else None
 
 
 def log_service():
     return getattr(_app, 'log_service', None) if _app else None
+
+
+async def embedded_bots(manager) -> list[dict]:
+    """优先使用在事件循环内获取状态快照的新版管理器。"""
+    if manager is None:
+        return []
+    load = getattr(manager, 'list_bots_async', None)
+    if load is not None:
+        return await load()
+    return await asyncio.to_thread(manager.list_bots)
 
 
 def connected_ids() -> list:
@@ -114,7 +138,11 @@ async def get_nickname(user_id: str, bot_qq: str = '') -> str:
 
 
 async def batch_nicknames(user_ids, bot_qq: str = '') -> dict:
-    result = {}
-    for uid in {str(u) for u in user_ids if u}:
-        result[uid] = await get_nickname(uid, bot_qq)
+    result: dict[str, str] = {}
+    # 分批调度，避免大列表产生与账号数量等量的待执行任务。
+    unique = list(dict.fromkeys(str(u) for u in user_ids if u))
+    for offset in range(0, len(unique), 8):
+        batch = unique[offset : offset + 8]
+        names = await asyncio.gather(*(get_nickname(uid, bot_qq) for uid in batch))
+        result.update(zip(batch, names, strict=True))
     return result

@@ -140,8 +140,19 @@ export function buildQQInfo(execPath, version) {
     appid = QQ_APPID_TABLE[version].appid;
     qua = QQ_APPID_TABLE[version].qua;
   } else {
-    // 非 Windows 的未知版本从 QQ native 模块读取 AppID。
-    appid = readAppidFromMajor(execPath, version);
+    // Linux QQ 在安装包的 package.json 中公开当前构建的应用编号。
+    if (os.platform() === "linux") {
+      try {
+        const file = path.join(path.dirname(execPath), "resources", "app", "package.json");
+        const pkg = JSON.parse(fs.readFileSync(file, "utf-8"));
+        if (pkg.version === version && /^\d+$/.test(String(pkg.appid?.linux))) {
+          appid = String(pkg.appid.linux);
+        }
+      } catch {
+        // 旧版客户端可能没有独立的 package.json。
+      }
+    }
+    appid = appid || readAppidFromMajor(execPath, version);
     const platformAppid = { win32: "537246092", darwin: "537246140", linux: "537246140" };
     appid = appid || platformAppid[os.platform()] || "537246092";
     const platformPrefix = { win32: "WIN", darwin: "MAC", linux: "LNX" };

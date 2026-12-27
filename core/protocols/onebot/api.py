@@ -1,9 +1,7 @@
 """OneBot v11 API 调用封装 (含常见扩展动作; 未封装的动作可直接用 call_api)"""
 
 import asyncio
-import json
 import logging
-import uuid
 from typing import Any
 
 from core.protocols.onebot.context import (
@@ -322,21 +320,22 @@ class OneBotAPI:
             context=dict(source_context),
             local=(str(self_id) in local_actions if self_id is not None else bool(local_actions)),
         )
-        if api_interceptors() and not interceptors_bypassed():
-            result = await self._run_api_interceptors(request, 0)
+        interceptors = api_interceptors()
+        if interceptors and not interceptors_bypassed():
+            result = await self._run_api_interceptors(request, interceptors, 0)
         else:
             result = await self._call_transport(request)
         return normalize_action_response(result, action=action)
 
-    async def _run_api_interceptors(self, request: ApiCallRequest, index: int):
-        interceptors = api_interceptors()
-        if index >= len(interceptors):
+    async def _run_api_interceptors(self, request: ApiCallRequest, interceptors: tuple, index: int):
+        # 同一次调用使用同一份链快照。热重载不会改变 call_next() 的位置。
+        while index < len(interceptors):
+            interceptor = interceptors[index]
+            if self._adapter.allows_self_id(interceptor.get('_allowed_bots'), str(request.self_id or '')):
+                break
+            index += 1
+        else:
             return await self._call_transport(request)
-
-        interceptor = interceptors[index]
-        allowed = interceptor.get('_allowed_bots')
-        if not self._adapter.allows_self_id(allowed, str(request.self_id or '')):
-            return await self._run_api_interceptors(request, index + 1)
 
         advanced = False
 
@@ -345,7 +344,7 @@ class OneBotAPI:
             if advanced:
                 raise RuntimeError('同一个 API 中间件不能重复调用 call_next()')
             advanced = True
-            return await self._run_api_interceptors(request, index + 1)
+            return await self._run_api_interceptors(request, interceptors, index + 1)
 
         try:
             from core.plugins.context import plugin_scope
@@ -391,16 +390,7 @@ class OneBotAPI:
             if response is None:
                 ws = self._adapter.get_bot_ws(self_id)
                 if ws is not None:
-                    echo = str(uuid.uuid4())
-                    future = asyncio.get_running_loop().create_future()
-                    self._adapter.register_api_response(echo, future, ws)
-                    try:
-                        send = getattr(ws, 'send_str', None) or ws.send_text
-                        await send(json.dumps({'action': action, 'params': params, 'echo': echo}, ensure_ascii=False))
-                        async with asyncio.timeout(30):
-                            response = await future
-                    finally:
-                        self._adapter.discard_api_response(echo)
+                    response = await self._adapter.call_ws_action(ws, action, params)
                 elif getattr(self._adapter, 'http_clients', None):
                     response = await self._adapter.http_call_action(action, params, self_id)
                 else:

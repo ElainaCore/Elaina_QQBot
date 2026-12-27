@@ -3,9 +3,10 @@
 import asyncio
 import contextlib
 import os
-import threading
+from typing import TYPE_CHECKING
 
-from core.foundation.logging import PLUGIN, get_logger, report_error
+from core.foundation.logging import PLUGIN, get_logger, report_error_async
+from core.plugins.context import PluginInfo
 
 log = get_logger(PLUGIN, '管理器')
 
@@ -13,76 +14,57 @@ log = get_logger(PLUGIN, '管理器')
 class _WatcherMixin:
     """监视插件文件变更并自动热重载。"""
 
-    def _mtimes_lock(self) -> threading.Lock:
-        lock = getattr(self, '_file_mtimes_guard', None)
-        if lock is None:
-            lock = threading.Lock()
-            self._file_mtimes_guard = lock
-        return lock
+    _plugins: dict[str, PluginInfo]
+    _closing: bool
+    _watcher_task: asyncio.Task[None] | None
+    _watcher_running: bool
 
-    def _scan_plugin_mtimes(self, pdir):
-        # 该函数经 asyncio.to_thread 调用，可能与监视循环 / reload 并发，
-        # 必须加锁，否则会触发 “dictionary changed size during iteration”。
-        with self._mtimes_lock():
-            for root, dirs, files in os.walk(pdir):
-                dirs[:] = [name for name in dirs if name != '__pycache__' and not name.startswith('.')]
-                for f in files:
-                    if f.endswith('.py'):
-                        fp = os.path.join(root, f)
-                        with contextlib.suppress(OSError):
-                            stat = os.stat(fp)
-                            self._file_mtimes[fp] = (stat.st_mtime_ns, stat.st_size)
+    if TYPE_CHECKING:
+        async def load(self, name: str, *, expected: PluginInfo | None = None) -> None: ...
 
-    def _snapshot_all_mtimes(self):
-        with self._mtimes_lock():
-            self._file_mtimes.clear()
-        for name in self._plugins:
-            pdir = os.path.join(self._dir, name)
-            if os.path.isdir(pdir):
-                self._scan_plugin_mtimes(pdir)
+    @staticmethod
+    def _scan_plugin_mtimes(pdir: str) -> dict[str, tuple[int, int]]:
+        result = {}
+        for root, dirs, files in os.walk(pdir):
+            dirs[:] = [name for name in dirs if name != '__pycache__' and not name.startswith('.')]
+            for filename in files:
+                if filename.endswith('.py'):
+                    path = os.path.join(root, filename)
+                    with contextlib.suppress(OSError):
+                        stat = os.stat(path)
+                        result[path] = (stat.st_mtime_ns, stat.st_size)
+        return result
 
-    def _plugin_of(self, filepath):
-        return os.path.relpath(filepath, self._dir).split(os.sep)[0]
-
-    def _detect_changed_plugins(self):
-        changed = set()
-        with self._mtimes_lock():
-            for fp, old_mt in list(self._file_mtimes.items()):
-                try:
-                    stat = os.stat(fp)
-                    if (stat.st_mtime_ns, stat.st_size) != old_mt:
-                        changed.add(self._plugin_of(fp))
-                except OSError:
-                    changed.add(self._plugin_of(fp))
-                    self._file_mtimes.pop(fp, None)
-            known = set(self._file_mtimes)
-        for name in self._plugins:
-            pdir = os.path.join(self._dir, name)
-            if not os.path.isdir(pdir):
-                continue
-            for root, dirs, files in os.walk(pdir):
-                dirs[:] = [item for item in dirs if item != '__pycache__' and not item.startswith('.')]
-                for f in files:
-                    if f.endswith('.py') and os.path.join(root, f) not in known:
-                        changed.add(name)
+    def _detect_changed_plugins(
+        self, snapshot: tuple[PluginInfo, ...]
+    ) -> list[tuple[PluginInfo, dict[str, tuple[int, int]]]]:
+        # 后台线程只读快照，插件注册表和指纹均由事件循环更新。
+        changed = []
+        for plugin in snapshot:
+            current = self._scan_plugin_mtimes(plugin.plugin_dir)
+            if current != plugin.mtimes:
+                changed.append((plugin, current))
         return changed
+
+    async def _watch_once(self):
+        snapshot = tuple(p for p in self._plugins.values() if p.enabled)
+        for plugin, current in await asyncio.to_thread(self._detect_changed_plugins, snapshot):
+            if self._closing:
+                return
+            if self._plugins.get(plugin.name) is not plugin or not plugin.enabled:
+                continue
+            # 只对同一版本尝试一次。失败保留旧版本，下一次文件变化再重试。
+            plugin.mtimes = current
+            try:
+                await self.load(plugin.name, expected=plugin)
+            except Exception as error:
+                await report_error_async(PLUGIN, plugin.name, error)
 
     async def _watcher_loop(self):
         while self._watcher_running:
             try:
                 await asyncio.sleep(2)
-                changed = await asyncio.to_thread(self._detect_changed_plugins)
-                for name in changed:
-                    if name in self._plugins:
-                        try:
-                            await self.reload(name)
-                        except Exception as e:
-                            report_error(PLUGIN, name, e)
-                        finally:
-                            await asyncio.to_thread(
-                                self._scan_plugin_mtimes,
-                                os.path.join(self._dir, name),
-                            )
+                await self._watch_once()
             except asyncio.CancelledError:
                 break
             except Exception as error:

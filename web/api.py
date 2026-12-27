@@ -64,6 +64,8 @@ def get_routes() -> list:
         web.post('/api/embedded/control/result', handle_embedded_control_result),
         # ── QLinux (Lagrange) 渠道 ──
         web.get('/api/qlinux/accounts', _(qlinux.handle_qlinux_accounts)),
+        web.post('/api/qlinux/runner/download', _(qlinux.handle_qlinux_runner_download)),
+        web.post('/api/qlinux/sign/health', _(qlinux.handle_qlinux_sign_health)),
         web.post('/api/qlinux/create', _(qlinux.handle_qlinux_create)),
         web.post('/api/qlinux/login/qr', _(qlinux.handle_qlinux_login_qr)),
         web.post('/api/qlinux/login/password', _(qlinux.handle_qlinux_login_password)),
@@ -158,7 +160,7 @@ def get_routes() -> list:
     ]
 
 
-def set_context(app_instance, base_dir: str):
+def set_context(app_instance, base_dir: str, *, updater=None):
     """注入运行时上下文到所有工具模块 (app_instance 即 Application)"""
     global _app, _base_dir
     _app = app_instance
@@ -174,7 +176,7 @@ def set_context(app_instance, base_dir: str):
     onebot_conn.set_context(app_instance)
     processes.set_context(app_instance)
     qq_versions.set_context(app_instance)
-    update.set_context(app_instance, base_dir)
+    update.set_context(app_instance, base_dir, updater=updater)
 
 
 # ======================== 内联路由处理 ========================
@@ -255,7 +257,7 @@ async def handle_login(request: web.Request):
 
     if auth.needs_rehash(admin_pwd):
         hashed = await asyncio.to_thread(auth.hash_password, password)
-        cfg.set_value('settings', 'web.admin_password', hashed)
+        await cfg.set_value_async('settings', 'web.admin_password', hashed)
 
     auth.record_ip_access(ip, 'success')
     token = auth.create_session(request)

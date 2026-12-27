@@ -31,6 +31,10 @@ await api.get_group_info(group_id=123456, self_id='10001')
 
 事件中的 `event.reply()` 和 `event.call_api()` 自动携带当前 `self_id`。
 
+在 `config/connections.yaml` 中，`http_client` 可以通过 `self_id` 指定目标账号。兼容字段 `bot_id` 和 `uin` 在面板保存时会统一写为 `self_id`。未指定账号时，框架使用连接名称作为账号标识。
+
+正向和反向 WebSocket 只接受原连接上对应 `echo` 的回包。发送请求和等待回包共用 30 秒超时，正向连接的登录探测共用 10 秒。接口超时或连接断开时，调用返回失败响应。调用方主动取消任务时会收到 `asyncio.CancelledError`。发送超时不能证明对端未执行动作，重试发消息前请确认结果。
+
 ## 响应
 
 成功响应通常为：

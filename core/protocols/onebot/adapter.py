@@ -4,12 +4,15 @@ import asyncio
 import hmac
 import json
 import logging
+import uuid
+from collections.abc import Mapping
 from typing import Any
 from urllib.parse import quote, urlsplit
 
 import aiohttp
 
-from core.protocols.onebot.contract import Channel
+from core.foundation.json_utils import JSON_THREAD_THRESHOLD, loads_async
+from core.protocols.onebot.contract import FIELD_ALIASES, Channel, first_field
 from core.protocols.onebot.event import OneBotEvent, parse_event
 from core.protocols.onebot.protocol import normalize_action_response
 
@@ -30,31 +33,55 @@ class OneBotAdapter:
         self.local_actions: dict[str, Any] = {}
         self.local_channels: dict[str, str] = {}
         self.identity_aliases: dict[str, str] = {}
+        # 每个运行实例只撤销自己的绑定。同账号保留先上线的渠道，断开后提升下一条。
+        self._local_routes: dict[str, dict[Any, tuple[Any, str]]] = {}
+        self._alias_routes: dict[str, dict[Any, str]] = {}
         # 鉴权按端口和路径隔离，避免不同连接误用令牌或签名密钥。
         self.reverse_ws_tokens: dict[tuple, str] = {}
         self.reverse_http_secrets: dict[tuple, str] = {}
         self._http_session: aiohttp.ClientSession | None = None
         self.action_result_handler = action_result_handler
 
-    def register_local_bot(self, self_id: str, action, *, channel: str = Channel.EMBEDDED):
+    def register_local_bot(self, self_id: str, action, *, channel: str = Channel.EMBEDDED, owner=None):
         """注册由框架直接托管的账号动作。"""
         self_id = str(self_id)
-        self.local_actions[self_id] = action
-        self.local_channels[self_id] = str(channel or Channel.EMBEDDED)
-        self.bots[self_id] = {
-            'self_id': self_id,
-            'type': 'local',
-            'channel': self.local_channels[self_id],
-        }
+        routes = self._local_routes.setdefault(self_id, {})
+        routes[owner] = (action, str(channel or Channel.EMBEDDED))
+        self._sync_local_route(self_id)
 
-    def register_identity_alias(self, alias: str, self_id: str) -> None:
+    def has_local_route(self, self_id: str, owner) -> bool:
+        return owner in self._local_routes.get(str(self_id), {})
+
+    def _sync_local_route(self, self_id: str) -> None:
+        routes = self._local_routes.get(self_id)
+        if routes:
+            self.local_actions[self_id], self.local_channels[self_id] = next(iter(routes.values()))
+            if self_id not in self.websockets:
+                self.bots[self_id] = {'self_id': self_id, 'type': 'local', 'channel': self.local_channels[self_id]}
+        else:
+            self._local_routes.pop(self_id, None)
+            self.local_actions.pop(self_id, None)
+            self.local_channels.pop(self_id, None)
+            if self.bots.get(self_id, {}).get('type') == 'local':
+                self.bots.pop(self_id, None)
+
+    def register_identity_alias(self, alias: str, self_id: str, *, owner=None) -> None:
         """登记配置编号到真实 OneBot self_id 的稳定映射。"""
         alias, self_id = str(alias or '').strip(), str(self_id or '').strip()
         if alias and self_id and alias != self_id:
-            self.identity_aliases[alias] = self_id
+            routes = self._alias_routes.setdefault(alias, {})
+            routes[owner] = self_id
+            self.identity_aliases[alias] = next(iter(routes.values()))
 
-    def unregister_identity_alias(self, alias: str) -> None:
-        self.identity_aliases.pop(str(alias or ''), None)
+    def unregister_identity_alias(self, alias: str, *, owner=None) -> None:
+        alias = str(alias or '')
+        routes = self._alias_routes.get(alias, {})
+        routes.pop(owner, None)
+        if routes:
+            self.identity_aliases[alias] = next(iter(routes.values()))
+        else:
+            self._alias_routes.pop(alias, None)
+            self.identity_aliases.pop(alias, None)
 
     def resolve_self_id(self, self_id: str | None) -> str | None:
         """将内置 QQ 的临时编号解析为标准 self_id。"""
@@ -63,6 +90,8 @@ class OneBotAdapter:
         current = str(self_id)
         seen = set()
         while current in self.identity_aliases and current not in seen:
+            if current in self.local_actions or current in self.websockets:
+                break
             seen.add(current)
             current = self.identity_aliases[current]
         return current
@@ -102,16 +131,25 @@ class OneBotAdapter:
         requested = str(preferred or '').strip()
         if requested:
             resolved = str(self.resolve_self_id(requested) or requested)
-            if resolved in ids:
-                return resolved
+            return resolved if resolved in ids else ''
         return ids[0] if len(ids) == 1 else ''
 
     def bot_accounts(self) -> list[dict[str, Any]]:
         """返回渠道无关的在线机器人目录，供 Web 和插件面板使用。"""
         http_ids = {self._canonical(client.get('self_id')) for client in self.http_clients.values()}
+        # 每次查询只遍历一次账号和别名表，保持同一真实账号取首条记录的规则。
+        records: dict[str, dict] = {}
+        aliases_by_id: dict[str, list[str]] = {}
+        for key, item in self.bots.items():
+            if not str(key).startswith('forward:'):
+                records.setdefault(self._canonical(key), item)
+        for alias, target in self.identity_aliases.items():
+            actual = self._canonical(target)
+            if alias != actual:
+                aliases_by_id.setdefault(actual, []).append(alias)
         accounts = []
         for actual in self.connected_self_ids():
-            record = self._account_record(actual)
+            record = records.get(actual, {})
             channel = self.local_channels.get(actual) or str(record.get('channel') or Channel.ONEBOT)
             # 本地动作只是传输实现，不能覆盖实际接入渠道。QLinux 账号虽然
             # 也注册为 local action，但面板必须按 QLinux 处理，否则会被
@@ -124,8 +162,7 @@ class OneBotAdapter:
                                    'websocket' if actual in self.websockets else
                                    'http' if actual in http_ids else str(record.get('type') or 'onebot'))
                 runtime_mode = channel
-            aliases = sorted(alias for alias, target in self.identity_aliases.items()
-                             if self._canonical(target) == actual and alias != actual)
+            aliases = sorted(aliases_by_id.get(actual, []))
             # 只有框架托管的运行时 (内置 QQ / QQ 注入) 才带 bot_id。
             # Web 面板以 bot_id 是否存在区分「内置 QQ」页签，纯 OneBot 连接
             # 若回填 QQ 号会被误判成内置账号并带出内置专属配置入口。
@@ -147,20 +184,10 @@ class OneBotAdapter:
     def _canonical(self, value: Any) -> str:
         return str(self.resolve_self_id(value) or value or '').strip()
 
-    def _account_record(self, self_id: str) -> dict[str, Any]:
-        for key, record in self.bots.items():
-            if str(key).startswith('forward:') or self._canonical(key) != self_id:
-                continue
-            return dict(record)
-        return {}
-
-    def unregister_local_bot(self, self_id: str):
+    def unregister_local_bot(self, self_id: str, *, owner=None):
         self_id = str(self_id)
-        self.local_actions.pop(self_id, None)
-        self.local_channels.pop(self_id, None)
-        record = self.bots.get(self_id)
-        if record and record.get('type') == 'local':
-            self.bots.pop(self_id, None)
+        self._local_routes.get(self_id, {}).pop(owner, None)
+        self._sync_local_route(self_id)
 
     async def call_local_action(
         self,
@@ -192,7 +219,7 @@ class OneBotAdapter:
         """判断未指定账号时是否存在无法安全选择的出站连接。"""
         identities = set(self.connected_self_ids())
         anonymous_http = sum(1 for client in self.http_clients.values() if not client.get('self_id'))
-        return len(identities) > 1 or anonymous_http > 1 or (anonymous_http and identities)
+        return len(identities) + anonymous_http > 1
 
     @staticmethod
     def _normalize_endpoint_path(path: Any) -> str:
@@ -225,13 +252,13 @@ class OneBotAdapter:
                 return m[key]
         return ''
 
-    def _check_signature(self, body: bytes, signature: str | None, secret: str = '') -> bool:
+    def _check_signature(self, body: bytes | bytearray, signature: str | None, secret: str = '') -> bool:
         if not secret:
             return True
         if not signature:
             return False
         sig = hmac.new(secret.encode('utf-8'), body, 'sha1').hexdigest()
-        return hmac.compare_digest(signature, 'sha1=' + sig)
+        return hmac.compare_digest(signature.encode(), ('sha1=' + sig).encode())
 
     def _check_access_token(self, auth_header: str | None, token: str = '') -> bool:
         if not token:
@@ -241,14 +268,14 @@ class OneBotAdapter:
         parts = auth_header.split(' ', 1)
         if len(parts) != 2 or parts[0].lower() != 'bearer':
             return False
-        return hmac.compare_digest(parts[1], token)
+        return hmac.compare_digest(parts[1].encode(), token.encode())
 
-    def parse_event(self, data: dict, default_self_id: str = '', source: str = '') -> OneBotEvent | None:
+    def parse_event(self, data: object, default_self_id: str = '', source: str = '') -> OneBotEvent | None:
         """解析事件，并把全部账号别名收敛为标准 self_id。"""
         if not isinstance(data, dict):
             return None
         payload = dict(data)
-        supplied_self_id = payload.get('self_id')
+        supplied_self_id = first_field(payload, 'self_id', *FIELD_ALIASES['self_id'])
         if supplied_self_id in (None, '', 0, '0'):
             supplied_self_id = default_self_id
         canonical_self_id = self.resolve_self_id(str(supplied_self_id)) if supplied_self_id else ''
@@ -258,30 +285,75 @@ class OneBotAdapter:
             payload['_source'] = str(source)
         return parse_event(payload, canonical_self_id or default_self_id)
 
-    def decode_http_event(self, body: bytes, headers: dict, port=None, path=None) -> tuple[dict | None, int]:
+    @staticmethod
+    def _decode_object(body: str | bytes | bytearray) -> dict | None:
+        try:
+            data = json.loads(body)
+        except (TypeError, ValueError, RecursionError):
+            return None
+        return data if isinstance(data, dict) else None
+
+    def decode_ws_event(self, body: str, ws) -> dict | None:
+        """正反向连接按相同规则处理回包，只把事件交给入口。"""
+        return self._route_ws_event(self._decode_object(body), ws)
+
+    async def decode_ws_event_async(self, body: str, ws) -> dict | None:
+        """大帧只在线程中解码，等待中的 Future 始终由所属事件循环完成。"""
+        if len(body) < JSON_THREAD_THRESHOLD:
+            return self.decode_ws_event(body, ws)
+        data = await asyncio.to_thread(self._decode_object, body)
+        return self._route_ws_event(data, ws)
+
+    def _route_ws_event(self, data: dict | None, ws) -> dict | None:
+        if data is None:
+            return None
+        echo = data.get('echo')
+        if echo is not None and self.resolve_api_response(echo, data, ws):
+            return None
+        return data if 'post_type' in data or 'postType' in data else None
+
+    def decode_http_event(self, body: bytes | bytearray, headers: Mapping[str, str], port=None, path=None) -> tuple[dict | None, int]:
         """校验并解码 HTTP 上报，事件解析统一交给 Application。"""
+        data, status = self._decode_http_body(body, *self._http_event_headers(headers, port, path))
+        if data is not None:
+            self._register_http_bot(data['self_id'])
+        return data, status
+
+    async def decode_http_event_async(self, body: bytes | bytearray, headers: Mapping[str, str], port=None, path=None) -> tuple[dict | None, int]:
+        """在线程里处理大请求的签名与 JSON，取消或热重载后不再发布旧连接。"""
+        if len(body) < JSON_THREAD_THRESHOLD:
+            return self.decode_http_event(body, headers, port, path)
+        endpoints = self.reverse_http_secrets
+        data, status = await asyncio.to_thread(self._decode_http_body, body, *self._http_event_headers(headers, port, path))
+        if endpoints is not self.reverse_http_secrets:
+            return None, 503
+        if data is not None:
+            self._register_http_bot(data['self_id'])
+        return data, status
+
+    def _http_event_headers(self, headers: Mapping[str, str], port, path):
         self_id = headers.get('x-self-id') or headers.get('X-Self-ID')
+        signature = headers.get('x-signature') or headers.get('X-Signature')
+        return self_id, signature, self.expected_http_secret(port, path)
+
+    def _decode_http_body(self, body, self_id, signature, secret) -> tuple[dict | None, int]:
         if not self_id:
             return None, 400
-
-        signature = headers.get('x-signature') or headers.get('X-Signature')
-        if not self._check_signature(body, signature, self.expected_http_secret(port, path)):
+        if not self._check_signature(body, signature, secret):
             return None, 401
 
-        try:
-            json_data = json.loads(body)
-        except (json.JSONDecodeError, UnicodeDecodeError, TypeError):
+        json_data = self._decode_object(body)
+        if json_data is None:
             return None, 400
-        if not isinstance(json_data, dict):
-            return None, 400
-        body_self_id = str(json_data.get('self_id') or '')
+        body_self_id = str(first_field(json_data, 'self_id', *FIELD_ALIASES['self_id']) or '')
         if body_self_id and body_self_id != str(self_id):
             return None, 400
         json_data['self_id'] = str(self_id)
         if 'post_type' not in json_data and 'postType' not in json_data:
             return None, 400
+        return json_data, 204
 
-        self_id = str(self_id)
+    def _register_http_bot(self, self_id: str) -> None:
         if self_id not in self.bots:
             self.bots[self_id] = {
                 'self_id': self_id,
@@ -289,8 +361,6 @@ class OneBotAdapter:
                 'channel': str(Channel.ONEBOT),
             }
             logger.info(f'Bot {self_id} HTTP 连接')
-
-        return json_data, 204
 
     def validate_websocket_headers(self, headers: dict, port=None, path=None) -> tuple:
         """验证 WebSocket 连接头 (按 端口+路径 选取该连接配置的 token)"""
@@ -329,7 +399,25 @@ class OneBotAdapter:
             self.cancel_api_responses(active_ws)
         self.bots.pop(self_id, None)
         self.websockets.pop(self_id, None)
+        if self_id in self._local_routes:
+            self._sync_local_route(self_id)
         return True
+
+    async def call_ws_action(self, ws, action: str, params: dict, *, timeout: float = 30, echo: str | None = None) -> dict:
+        """写入与等待回包共用超时，断连、写入失败或取消均释放对应请求。"""
+        echo = echo or str(uuid.uuid4())
+        payload = json.dumps({'action': action, 'params': params, 'echo': echo}, ensure_ascii=False)
+        send = getattr(ws, 'send_str', None) or ws.send_text
+        future: asyncio.Future[dict] = asyncio.get_running_loop().create_future()
+        self.register_api_response(echo, future, ws)
+        try:
+            async with asyncio.timeout(timeout):
+                await send(payload)
+                return await future
+        finally:
+            # 换线后同一个 echo 可能已由新请求接管。
+            if self.api_responses.get(echo) is future:
+                self.discard_api_response(echo)
 
     def register_api_response(
         self,
@@ -347,9 +435,11 @@ class OneBotAdapter:
         else:
             self._api_response_owners.pop(echo, None)
 
-    def resolve_api_response(self, echo, payload: dict) -> bool:
+    def resolve_api_response(self, echo, payload: dict, owner=None) -> bool:
         """完成指定 API 响应；未知或已经结束的 echo 返回 False。"""
         key = str(echo)
+        if key in self._api_response_owners and self._api_response_owners[key] is not owner:
+            return False
         future = self.api_responses.pop(key, None)
         self._api_response_owners.pop(key, None)
         if future is None or future.done():
@@ -444,7 +534,7 @@ class OneBotAdapter:
                 raise ValueError('OneBot HTTP 响应超过 32 MB 限制')
         if not body:
             return {}
-        data = json.loads(body)
+        data = await loads_async(body)
         if not isinstance(data, dict):
             raise ValueError('OneBot HTTP 响应根节点不是对象')
         return data
@@ -493,6 +583,6 @@ class OneBotAdapter:
                     data.setdefault('status', 'failed')
                     data.setdefault('retcode', response.status)
                 return data
-        except (aiohttp.ClientError, TimeoutError, ValueError, json.JSONDecodeError) as error:
+        except (aiohttp.ClientError, TimeoutError, ValueError, RecursionError) as error:
             logger.warning('OneBot HTTP 接口调用失败: %s - %s', normalized_action, error)
             return None

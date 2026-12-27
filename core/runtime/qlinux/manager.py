@@ -4,21 +4,24 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import json
 import logging
+import os
+import re
+import shutil
 import time
+from functools import cached_property
 from pathlib import Path
 
-import aiohttp
-
+from core.foundation.atomic import atomic_write_text
 from core.foundation.config import cfg
+from core.foundation.tasks import finish_before_cancel, finish_in_thread
 from core.protocols.onebot.cache import MessageCache
+from core.protocols.onebot.contract import Channel, normalize_int
 from core.protocols.onebot.event import normalize_event
 from core.protocols.onebot.identity import (
     message_id as build_message_id,
-)
-from core.protocols.onebot.identity import (
-    normalize_message_identity,
 )
 from core.protocols.onebot.protocol import action_failed, action_ok
 from core.runtime.embedded.packet import build_inline_keyboard_click_packet
@@ -27,12 +30,16 @@ from core.runtime.qlinux.message_codec import to_segments
 from core.runtime.qlinux.runner import (
     RunnerDownloader,
     RunnerRPC,
+    RunnerUnavailableError,
     runner_event_to_onebot,
 )
+from core.runtime.qlinux.signing import SignConfigError, SignService, SignStatus
+from core.services.files import write_json
 
 log = logging.getLogger('ElainaQQ.qlinux')
-
-_DEFAULT_SIGN_SERVER = 'https://esign.linsur.cn/'
+_RESUMABLE = {'online', 'connecting', 'reconnecting', 'resume_pending'}
+_RESUME_DELAY = 10
+_RESUME_COOLDOWN = 300
 
 
 class QLinuxManager:
@@ -45,73 +52,120 @@ class QLinuxManager:
         self._bin_dir = self._data_dir / 'bin'
         self._accounts_path = self._data_dir / 'accounts.json'
         self._accounts: dict[str, dict] = {}  # bot_id -> account meta
+        self._save_task: asyncio.Task[None] | None = None
+        self._save_pending = False
         self._rpc: RunnerRPC | None = None
-        self._downloader: RunnerDownloader | None = None
+        self._download_task: asyncio.Task[None] | None = None
+        self._download_progress = (0, 0)
+        self._download_error = ''
         self._starting = False
-        # 并发请求 (例如账号列表触发后台启动后立即点击扫码) 共享同一次启动，
+        # 并发的登录和恢复请求共享同一次启动。
         self._start_task: asyncio.Task | None = None
-        self._login_waits: dict[str, asyncio.Future] = {}  # bot_id -> 登录结果等待
-        # Lagrange 的 Login() 不是可重入操作。启动恢复和面板点击扫码可能
+        # 同一账号的登录操作不可重入。
         self._login_active: set[str] = set()
-        self._registered_uins: set[str] = set()
-        self._ingest_tasks: set[asyncio.Task] = set()
+        self._resume_tasks: dict[str, asyncio.Task] = {}
+        self._resume_attempts: dict[str, float] = {}
+        self._runner_bots: set[str] = set()
+        self._bot_lock = asyncio.Lock()
+        self._qr_cache: dict[str, dict] = {}
         self._message_cache = MessageCache()
         self._shutting_down = False
-        # Runner 进程可能因协议升级或底层网络异常短暂退出。动作请求
-        # 不能把这次瞬时故障直接暴露给对比任务；恢复锁保证并发请求只
-        # 重建一次 runner。
+        # 恢复锁保证并发请求只重建一次 runner。
         self._runner_recovery_lock = asyncio.Lock()
         # 版本标记变化时替换仍在运行的旧进程，避免更新后继续使用旧协议。
         self._runner_lifecycle_lock = asyncio.Lock()
         self._watchdog_task: asyncio.Task | None = None
-        # 签名服务健康探测：签名端抖动会表现为 runner 章节失败，但不应被
-        # 当成 runner 进程故障而粗暴重启，否则账号会被反复踢下线。
+        # 签名健康检查与本地进程探活相互独立。
         self._sign_health_task: asyncio.Task | None = None
-        self._sign_healthy = True
-        self._sign_last_error = ''
+        self._sign_status = SignStatus()
+        self._probed_service: SignService | None = None
+        self._last_interruption: dict | None = None
         self._load_accounts()
 
     # ---------- 配置 ----------
 
-    def _sign_server(self) -> str:
-        value = cfg.get('settings', 'qlinux.sign_server', '')
-        return str(value or _DEFAULT_SIGN_SERVER)
+    @staticmethod
+    def _sign_service() -> SignService:
+        return SignService.parse(
+            os.environ.get('ELAINAQQ_SIGN_SERVER') or cfg.get('settings', 'qlinux.sign_server', ''),
+            cfg.get('settings', 'qlinux.sign_health_path', 'health'),
+        )
 
-    def sign_healthy(self) -> bool:
-        """签名服务是否可用（用于面板展示与降噪诊断）。"""
-        return self._sign_healthy
+    def needs_restore(self) -> bool:
+        return any(acc.get('status') in _RESUMABLE for acc in self._accounts.values())
+
+    async def restore(self) -> None:
+        if self.needs_restore():
+            try:
+                await self.ensure_started()
+            except RunnerUnavailableError as exc:
+                log.info('QLinux 保留待恢复账号，%s', exc)
+            except SignConfigError as exc:
+                log.warning('QLinux 暂停恢复账号，%s', exc)
+
+    @property
+    def running(self) -> bool:
+        return bool(self._rpc and self._rpc.alive)
+
+    def sign_healthy(self) -> bool | None:
+        return self._sign_status.healthy
 
     def sign_status(self) -> dict:
-        return {'healthy': self._sign_healthy, 'error': self._sign_last_error}
+        try:
+            service = self._sign_service()
+            result = self._sign_status if service == self._probed_service else SignStatus()
+        except SignConfigError as exc:
+            service = None
+            result = SignStatus(None, str(exc))
+        status = result.public()
+        status['configured'] = service is not None
+        status['last_interruption'] = dict(self._last_interruption) if self._last_interruption else None
+        status['environment_override'] = bool(os.environ.get('ELAINAQQ_SIGN_SERVER'))
+        status['restart_pending'] = self.running and (not service or self._rpc_or_raise().sign_server != service.server)
+        status.update(responses_valid=0, requests_failed=0, last_request_at=0, last_request_error='')
+        if self._rpc and not status['restart_pending']:
+            status.update(self._rpc.sign_traffic())
+            if not status['last_request_error']:
+                status['last_request_error'] = self._rpc.recent_sign_error
+        return status
+
+    async def probe_sign(self) -> dict:
+        try:
+            service = self._sign_service()
+            result = await service.probe()
+        except SignConfigError:
+            return self.sign_status()
+        if result != self._sign_status:
+            if result.healthy is False:
+                log.warning('QLinux 签名服务异常: %s', result.error)
+            elif result.healthy:
+                log.info('QLinux 签名健康检查通过')
+        self._probed_service, self._sign_status = service, result
+        return self.sign_status()
+
+    async def reload_sign_service(self) -> None:
+        """切换上游后关闭旧入口。清空配置时保留会话，停止签名流量。"""
+        if self._shutting_down or not (self._rpc or self._start_task or self.needs_restore()):
+            return
+        starting = self._start_task
+        if starting and not starting.done():
+            await asyncio.gather(asyncio.shield(starting), return_exceptions=True)
+        async with self._runner_lifecycle_lock:
+            try:
+                service = self._sign_service()
+            except SignConfigError:
+                service = None
+            if self._rpc:
+                if service and self._rpc.sign_server == service.server:
+                    return
+                await self._stop_runner_for_restart(self._rpc)
+        if service and self.needs_restore():
+            await self.restore()
 
     async def _sign_health_loop(self) -> None:
-        """定期探测签名服务，避免把签名抖动误判为 runner/账号故障。"""
-        url = self._sign_server().rstrip('/') + '/health'
-        # 允许配置为不带 /health 的兼容端：探测失败仅是提示，不影响运行。
         while not self._shutting_down:
-            try:
-                async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5)) as session, session.get(url) as resp:
-                    healthy = resp.status < 500
-                    body = '' if healthy else f'HTTP {resp.status}'
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001
-                healthy, body = False, str(exc)
-            if healthy != self._sign_healthy:
-                if healthy:
-                    log.info('QLinux 签名服务已恢复: %s', self._sign_server())
-                else:
-                    log.warning(
-                        'QLinux 签名服务不可用: %s (%s)。账号可能无法收发消息，'
-                        '但不会因此重启 runner。',
-                        self._sign_server(), body,
-                    )
-            self._sign_healthy = healthy
-            self._sign_last_error = '' if healthy else body
-            try:
-                await asyncio.sleep(30)
-            except asyncio.CancelledError:
-                raise
+            await self.probe_sign()
+            await asyncio.sleep(30)
 
     def enabled(self) -> bool:
         # 默认开启 (与 Application 装配逻辑一致), 显式 enabled: false 才禁用
@@ -151,31 +205,41 @@ class QLinuxManager:
             or ('二维码状态' in error_text and ('过期' in error_text or 'expired' in error_text))
         )
 
-    def _mark_qr_expired(self, bot_id: str, state: object = '', error: object = '') -> None:
-        """二维码过期只结束本次扫码流程，账号保持离线且不自动重登。"""
-        acc = self._accounts.get(bot_id)
-        message = '二维码已过期，请重新获取二维码'
-        if acc:
-            acc['status'] = 'offline'
-            acc['last_state'] = state or 'CodeExpired'
-            acc['last_error'] = message
-            self._unbind_account(bot_id)
-            self._save_accounts()
+    def _finish_qr(self, bot_id: str, state: object, error: object = '') -> bool:
+        """处理最终扫码状态。runner 可能随后按任意顺序发送两个失败事件。"""
+        acc = self._accounts[bot_id]
+        reason = str(state).lower()
+        if self._is_qr_expired(state, error) or reason == '17':
+            message = '二维码已过期，请重新获取二维码'
+        elif reason in {'54', 'canceled', 'cancelled', 'canceledbyuser'}:
+            message = '已在手机上取消登录'
+        elif reason in {'144', 'invalid'}:
+            message = '二维码无效，请重新获取二维码'
+        else:
+            return False
+        acc.update(status='offline', last_state=state or 'CodeExpired', last_error=message)
+        self._unbind_account(bot_id)
         self._login_active.discard(bot_id)
-        fut = self._login_waits.pop(bot_id, None)
-        if fut and not fut.done():
-            fut.set_result({'success': False, 'state': state or 'CodeExpired', 'error': message})
+        self._qr_cache.pop(bot_id, None)
+        self._save_accounts()
+        return True
+
+    def _record_interruption(self, rpc: RunnerRPC) -> None:
+        traffic = rpc.sign_traffic()
+        self._last_interruption = {
+            'time': int(time.time()),
+            'request_error': traffic.get('last_request_error') or rpc.recent_sign_error,
+        }
 
     async def _recover_runner(self, failed_rpc: RunnerRPC) -> None:
         """重建失效 runner，并恢复已持久化的 bot 实例。"""
-        if self._shutting_down:
-            return
         async with self._runner_recovery_lock:
             if self._shutting_down:
                 return
             # 其他并发请求可能已经完成了恢复。
-            if self._rpc is not failed_rpc and self._rpc and self._rpc.alive:
+            if self._rpc is not failed_rpc:
                 return
+            self._record_interruption(failed_rpc)
             # 保留可恢复账号的状态，供 ensure_started 触发快速重登；
             # 仅清理其他账号，避免恢复流程自己把恢复条件抹掉。
             resumable = {
@@ -196,21 +260,34 @@ class QLinuxManager:
         params: dict | None = None,
         *,
         timeout: float = 60,
-        retry_on_restart: bool = True,
+        retry_on_restart: bool | None = None,
     ):
-        """调用 runner；进程级失败时自动恢复并仅重试一次。"""
+        """进程级故障后只自动重试只读请求，避免重复发送和重复执行管理操作。"""
+        if retry_on_restart is None:
+            retry_on_restart = method in {'ping', 'bot.info', 'bot.list'} or method.endswith(('.list', '.info', '.get')) or method.startswith('msg.history.')
         await self.ensure_started()
         rpc = self._rpc_or_raise()
         try:
             return await rpc.call(method, params, timeout=timeout)
         except (RuntimeError, BrokenPipeError, ConnectionError) as exc:
-            if not retry_on_restart or not self._is_runner_process_error(exc):
+            if not self._is_runner_process_error(exc):
                 raise
-            log.warning('QLinux runner 请求失败，准备恢复后重试: %s (%s)', method, exc)
+            log.warning('QLinux runner 请求失败，准备恢复: %s', method)
             await self._recover_runner(rpc)
+            if not retry_on_restart:
+                raise RuntimeError(f'runner 中断，{method} 执行结果未知，未自动重试') from exc
             return await self._rpc_or_raise().call(method, params, timeout=timeout)
 
     # ---------- 账号持久化 ----------
+
+    def _account_path(self, bot_id: str) -> Path:
+        if not re.fullmatch(r'[\w-]{1,80}', bot_id) or re.fullmatch(r'(?i:con|prn|aux|nul|com[0-9]|lpt[0-9])', bot_id):
+            raise ValueError('QLinux 账号 ID 无效')
+        base = self._data_dir / 'bots'
+        path = base / bot_id
+        if path.is_symlink() or path.resolve().parent != base.resolve():
+            raise ValueError('QLinux 账号目录无效')
+        return path
 
     def _load_accounts(self) -> None:
         if not self._accounts_path.is_file():
@@ -227,42 +304,120 @@ class QLinuxManager:
         # 逐条校验：单条损坏不应导致其后的所有账号都无法加载。
         for acc in raw:
             if not isinstance(acc, dict) or not str(acc.get('bot_id') or '').strip():
-                log.warning('跳过无效的 QLinux 账号记录: %r', acc)
+                log.warning('跳过无效的 QLinux 账号记录')
                 continue
+            try:
+                account_dir = self._account_path(str(acc['bot_id']))
+                if any(self._account_path(key) == account_dir for key in self._accounts):
+                    raise ValueError('重复的账号目录')
+            except (ValueError, OSError):
+                log.warning('跳过目录无效的 QLinux 账号')
+                continue
+            if acc.get('status') in {'waiting_scan', 'confirming', 'password_login', 'sms', 'captcha', 'new_device'}:
+                acc['status'] = 'offline'
+                changed = True
             if 'protocol' in acc:
                 acc.pop('protocol')
                 changed = True
             self._accounts[str(acc['bot_id'])] = acc
         if changed:
-            self._save_accounts()
+            # 仅在应用启动的构造线程中执行，尚未对外发布实例。
+            atomic_write_text(self._accounts_path, json.dumps(list(self._accounts.values()), ensure_ascii=False, indent=2))
 
-    def _save_accounts(self) -> None:
-        self._data_dir.mkdir(parents=True, exist_ok=True)
-        self._accounts_path.write_text(
-            json.dumps(list(self._accounts.values()), ensure_ascii=False, indent=2),
-            encoding='utf-8')
+    def _save_accounts(self) -> asyncio.Task[None]:
+        """事件回调只标记变更，始终由一个任务按顺序保存最新快照。"""
+        self._save_pending = True
+        if self._save_task is None or self._save_task.done():
+            self._save_task = asyncio.create_task(self._flush_accounts(), name='qlinux-save-accounts')
+            self._save_task.add_done_callback(self._report_save_failure)
+        return self._save_task
+
+    @staticmethod
+    def _report_save_failure(task: asyncio.Task[None]) -> None:
+        if not task.cancelled() and (error := task.exception()) is not None:
+            log.error('保存 QLinux 账号配置失败: %s', error)
+
+    async def _flush_accounts(self) -> None:
+        while self._save_pending:
+            self._save_pending = False
+            snapshot = copy.deepcopy(list(self._accounts.values()))
+            try:
+                await write_json(self._accounts_path, snapshot)
+            except Exception:
+                if not self._save_pending:
+                    raise
+                log.warning('保存 QLinux 账号配置失败，继续写入最新快照')
 
     # ---------- runner 托管 ----------
 
-    async def ensure_started(self) -> None:
-        """启动 runner (如未运行); 二进制缺失自动走 Releases 下载。"""
-        async with self._runner_lifecycle_lock:
-            if self._rpc and self._rpc.alive:
-                downloader = self._downloader or RunnerDownloader(self._bin_dir)
-                self._downloader = downloader
-                if downloader.has_runner():
-                    return
-                if self._rpc and self._rpc.alive and not downloader.has_runner():
-                    log.warning('QLinux runner 版本标记失效，准备替换旧进程')
-                    await self._stop_runner_for_restart(self._rpc)
+    @cached_property
+    def _downloader(self) -> RunnerDownloader:
+        return RunnerDownloader(self._bin_dir, self._record_download)
 
-            # 不能在 _starting 时直接返回: Web 请求可能紧接着访问 _rpc，
-            existing_task = self._start_task
-            if existing_task and not existing_task.done():
-                start_task = existing_task
-            else:
+    def _record_download(self, downloaded: int, total: int) -> None:
+        self._download_progress = (downloaded, total)
+
+    @property
+    def downloading(self) -> bool:
+        return self._download_task is not None and not self._download_task.done()
+
+    async def runner_status(self) -> dict:
+        """账号轮询只检查本地文件或返回当前下载进度。"""
+        if self.downloading:
+            done, total = self._download_progress
+            return {'state': 'downloading', 'installed': False, 'downloaded': done, 'total': total, 'message': '正在下载并校验协议端'}
+        status = await asyncio.to_thread(self._downloader.local_status)
+        if self._download_error and not status['installed']:
+            status['error'] = self._download_error
+        return status
+
+    async def request_runner_download(self) -> dict:
+        """仅接收用户发起的安装请求。重复点击复用同一次下载，不启动进程。"""
+        async with self._runner_lifecycle_lock:
+            status = await self.runner_status()
+            if self._shutting_down:
+                raise RunnerUnavailableError('QLinux 正在停止')
+            if status['state'] == 'unsupported':
+                raise RunnerUnavailableError(status['message'])
+            if status['installed'] or self.downloading:
+                return status
+            if self.running or (self._start_task is not None and not self._start_task.done()):
+                raise RunnerUnavailableError('协议端正在运行，请先停止协议端再安装')
+            self._download_progress = (0, 0)
+            self._download_error = ''
+            self._download_task = asyncio.create_task(self._install_runner(), name='qlinux-runner-download')
+            return await self.runner_status()
+
+    async def _install_runner(self) -> None:
+        try:
+            await self._downloader.ensure_runner()
+        except Exception as exc:
+            self._download_error = '协议端下载或校验失败，请检查网络及目录写入权限后重试'
+            log.warning('QLinux 协议端手动安装失败: %s', type(exc).__name__)
+
+    async def ensure_started(self) -> None:
+        """启动本地已安装的协议端。启动、恢复或登录均不触发下载。"""
+        async with self._runner_lifecycle_lock:
+            if self._shutting_down:
+                raise RuntimeError('QLinux 正在停止')
+            if self.downloading:
+                raise RunnerUnavailableError('协议端正在下载，请等待安装完成')
+            start_task = self._start_task
+            if start_task is None or start_task.done():
+                service = self._sign_service()
+                exe = await asyncio.to_thread(self._downloader.require_installed)
+                if self._shutting_down:
+                    raise RuntimeError('QLinux 正在停止')
+                if self._rpc:
+                    if not self._rpc.alive:
+                        # 请求可能早于 EOF 回调到达。先关闭旧进程的回环入口再创建新进程。
+                        self._record_interruption(self._rpc)
+                    elif self._rpc.sign_server == service.server:
+                        return
+                    log.info('QLinux runner 不可用或配置变化，正在重启')
+                    await self._stop_runner_for_restart(self._rpc)
                 loop = asyncio.get_running_loop()
-                start_task = loop.create_task(self._start_runner(), name='qlinux-runner-start')
+                start_task = loop.create_task(self._start_runner(exe), name='qlinux-runner-start')
                 self._start_task = start_task
 
         # 不要在生命周期锁内等待启动任务。runner 读取循环在启动阶段
@@ -275,6 +430,11 @@ class QLinuxManager:
 
     async def _stop_runner_for_restart(self, rpc: RunnerRPC) -> None:
         """停止待升级 runner，但保留账号票据供新进程恢复。"""
+        health = self._sign_health_task
+        self._sign_health_task = None
+        if health and not health.done() and health is not asyncio.current_task():
+            health.cancel()
+            await asyncio.gather(health, return_exceptions=True)
         watchdog = self._watchdog_task
         self._watchdog_task = None
         if watchdog and not watchdog.done() and watchdog is not asyncio.current_task():
@@ -290,22 +450,22 @@ class QLinuxManager:
                 account['status'] = 'resume_pending'
         if resume_bot_ids:
             self._save_accounts()
-        self._login_active.clear()
+        self._mark_accounts_offline('协议端已重启，请重新登录', keep=resume_bot_ids)
         if self._rpc is rpc:
             self._rpc = None
         with contextlib.suppress(Exception):
             await rpc.stop()
 
-    async def _start_runner(self) -> None:
+    async def _start_runner(self, exe: Path) -> None:
         """执行一次 runner 启动；由 ensure_started 统一复用和等待。"""
         self._starting = True
         try:
-            self._downloader = RunnerDownloader(self._bin_dir)
-            exe = await self._downloader.ensure_runner()
+            self._runner_bots.clear()
+            self._qr_cache.clear()
             self._rpc = RunnerRPC(
                 exe,
                 self._data_dir / 'bots',
-                self._sign_server(),
+                self._sign_service().server,
                 self._on_runner_event,
                 self._on_runner_exit,
             )
@@ -318,51 +478,68 @@ class QLinuxManager:
                     self._sign_health_loop(), name='qlinux-sign-health'
                 )
             log.info('QLinux runner 就绪')
-            # 恢复已有账号。仅创建 runner 侧 Bot 不会开始收包，必须再调用
+            # 只有先前在线的账号需要重新创建并恢复登录。
             for bot_id in list(self._accounts):
+                acc = self._accounts.get(bot_id)
+                if not acc or acc.get('status') not in _RESUMABLE:
+                    continue
                 try:
-                    acc = self._accounts[bot_id]
                     # 当前仍处于 _start_runner() 内，不能调用会再次等待
                     # ensure_started() 的统一封装，否则 runner 恢复时会自等待。
                     await self._rpc.call('bot.create', {'bot_id': bot_id}, timeout=30)
-                    if acc.get('status') in {'online', 'connecting', 'reconnecting', 'resume_pending'}:
-                        # 账号重启恢复时，bot.online 事件可能早于插件动作请求，
-                        # 也可能因旧 runner/票据恢复流程没有再次派发。已保存的
-                        # UIN 足以恢复本地 OneBot 路由，避免出现“已登录但 1404”。
-                        self._register_account(bot_id)
-                        acc['status'] = 'reconnecting'
-                        self._save_accounts()
-                        self._login_active.add(bot_id)
-                        try:
-                            # 快速重登: 有效票据直接恢复会话, 失效才回退扫码。
-                            # 旧版本这里强制 login.qr, 每次框架重启都要重新扫码。
-                            await self._rpc.call('bot.login.resume', {'bot_id': bot_id}, timeout=10)
-                        except Exception:
-                            self._login_active.discard(bot_id)
-                            raise
-                except Exception:  # noqa: BLE001
+                    if self._accounts.get(bot_id) is not acc or acc.get('status') not in _RESUMABLE:
+                        await self._rpc.call('bot.stop', {'bot_id': bot_id}, timeout=10)
+                        continue
+                    self._runner_bots.add(bot_id)
+                    acc['status'] = 'reconnecting'
+                    acc.pop('last_error', None)
+                    acc.pop('last_state', None)
+                    self._save_accounts()
+                    self._login_active.add(bot_id)
+                    await self._rpc.call('bot.login.resume', {'bot_id': bot_id}, timeout=10)
+                except Exception:
+                    self._login_active.discard(bot_id)
+                    self._unbind_account(bot_id)
+                    if acc.get('status') == 'stopped':
+                        continue
+                    acc['status'] = 'offline'
+                    acc['last_error'] = '恢复登录失败，请重新登录'
+                    self._save_accounts()
                     log.exception('QLinux 账号恢复失败: %s', bot_id)
         finally:
             self._starting = False
 
     async def shutdown(self) -> None:
-        # 先取消未完成的事件派发任务，再关 runner，避免关闭中途丢事件。
-        for task in list(self._ingest_tasks):
-            task.cancel()
-        if self._ingest_tasks:
-            await asyncio.gather(*self._ingest_tasks, return_exceptions=True)
-            self._ingest_tasks.clear()
-        rpc = self._rpc
-        if rpc is None:
-            return
+        self._shutting_down = True
+        try:
+            await self._shutdown_runner()
+        finally:
+            if self._save_task is not None:
+                await finish_before_cancel(self._save_task)
 
-        # 先让 Lagrange 正常注销 SSO 会话，再结束 runner。直接杀进程会让
+    async def _shutdown_runner(self) -> None:
+        if self._download_task is not None:
+            self._download_task.cancel()
+            await asyncio.gather(self._download_task, return_exceptions=True)
+            self._download_task = None
+        retries = list(self._resume_tasks.values())
+        for task in retries:
+            task.cancel()
+        if retries:
+            await asyncio.gather(*retries, return_exceptions=True)
+        self._resume_tasks.clear()
+        start_task = self._start_task
+        if start_task and not start_task.done():
+            start_task.cancel()
+            await asyncio.gather(start_task, return_exceptions=True)
+        self._start_task = None
+        rpc = self._rpc
+        # 正常注销前记录需要在下次启动时恢复的账号。
         resume_bot_ids = {
             bot_id
             for bot_id, account in self._accounts.items()
             if account.get('status') in {'online', 'connecting', 'reconnecting'}
         }
-        self._shutting_down = True
         watchdog = self._watchdog_task
         self._watchdog_task = None
         if watchdog and not watchdog.done():
@@ -373,13 +550,17 @@ class QLinuxManager:
         if health and not health.done():
             health.cancel()
             await asyncio.gather(health, return_exceptions=True)
+        for bot_id in self._accounts:
+            self._unbind_account(bot_id)
+        if rpc is None:
+            return
         if rpc.alive:
             stop_tasks = [
                 asyncio.create_task(
                     rpc.call('bot.stop', {'bot_id': bot_id}, timeout=6),
                     name=f'qlinux-stop-{bot_id}',
                 )
-                for bot_id in list(self._accounts)
+                for bot_id in list(self._runner_bots)
             ]
             if stop_tasks:
                 await asyncio.gather(*stop_tasks, return_exceptions=True)
@@ -393,7 +574,7 @@ class QLinuxManager:
         try:
             await rpc.stop()
         finally:
-            self._shutting_down = False
+            self._runner_bots.clear()
             if self._rpc is rpc:
                 self._rpc = None
 
@@ -413,21 +594,13 @@ class QLinuxManager:
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:  # noqa: BLE001
-                    # ping 走同一 stdio 通道，签名服务卡住时 runner 可能只是
-                    # 忙而不是死了。此时重启 runner 会踢掉全部账号，必须区分：
-                    # 签名不可用时延长容忍度并只告警。
-                    if not self._sign_healthy:
-                        consecutive_failures = 0
-                        log.warning(
-                            'QLinux 探活失败，但签名服务当前不可用，暂不重启 runner: %s',
-                            exc,
-                        )
-                        continue
+                    # 本地 ping 不调用签名服务。签名不可用时延长观察期，但仍回收挂起进程。
                     consecutive_failures += 1
-                    log.warning('QLinux runner 探活失败 (%d/3): %s', consecutive_failures, exc)
-                    if consecutive_failures < 3:
+                    limit = 5 if self.sign_healthy() is False else 3
+                    log.warning('QLinux runner 探活失败 (%d/%d): %s', consecutive_failures, limit, exc)
+                    if consecutive_failures < limit:
                         continue
-                    log.error('QLinux runner 连续三次探活失败，准备恢复')
+                    log.error('QLinux runner 连续探活失败，准备恢复')
                     await self._recover_runner(rpc)
                     return
         except asyncio.CancelledError:
@@ -435,7 +608,7 @@ class QLinuxManager:
 
     async def _on_runner_exit(self, rpc: RunnerRPC) -> None:
         """runner stdout EOF/读取异常后立即恢复；看门狗仅作兜底。"""
-        if self._shutting_down:
+        if self._shutting_down or self._rpc is not rpc or self._starting:
             return
         try:
             await self._recover_runner(rpc)
@@ -454,10 +627,8 @@ class QLinuxManager:
         if adapter is not None:
             # 不依赖注册集合，进程崩溃或重载后仍要清理旧绑定。
             if uin:
-                adapter.unregister_local_bot(uin)
-            adapter.unregister_identity_alias(bot_id)
-        if uin:
-            self._registered_uins.discard(uin)
+                adapter.unregister_local_bot(uin, owner=(Channel.LAGRANGE, bot_id))
+            adapter.unregister_identity_alias(bot_id, owner=(Channel.LAGRANGE, bot_id))
 
     def _mark_accounts_offline(self, reason: str = '', *, keep: set[str] | None = None) -> None:
         """runner 通道丢失后立即清理所有旧在线状态。
@@ -466,163 +637,189 @@ class QLinuxManager:
         若一并改成 offline，_start_runner 的恢复分支将不再命中，账号会永久掉线。
         """
         keep = keep or set()
+        self._qr_cache.clear()
         changed = False
         for bot_id, acc in self._accounts.items():
-            if bot_id not in keep and acc.get('status') in {'online', 'connecting', 'reconnecting', 'password_login'}:
+            self._cancel_resume(bot_id)
+            if bot_id not in keep and acc.get('status') in {'online', 'connecting', 'reconnecting', 'password_login', 'waiting_scan', 'confirming', 'sms', 'captcha', 'new_device'}:
                 acc['status'] = 'offline'
                 if reason:
                     acc['last_error'] = reason
                 changed = True
             self._unbind_account(bot_id)
             self._login_active.discard(bot_id)
-        for fut in self._login_waits.values():
-            if not fut.done():
-                fut.cancel()
-        self._login_waits.clear()
         if changed:
             self._save_accounts()
 
+    def _cancel_resume(self, bot_id: str) -> None:
+        task = self._resume_tasks.pop(bot_id, None)
+        if task and not task.done() and task is not asyncio.current_task():
+            task.cancel()
+
+    def _schedule_resume(self, bot_id: str, acc: dict) -> None:
+        """仅对已在线账号的明确网络断开做一次延迟恢复。"""
+        rpc = self._rpc
+        if not rpc or not rpc.alive or not cfg.get('settings', 'qlinux.resume_on_disconnect', True):
+            return
+        last = self._resume_attempts.get(bot_id)
+        if last is not None and time.monotonic() - last < _RESUME_COOLDOWN:
+            return
+        acc.update(status='reconnecting', last_error='网络连接断开，稍后尝试恢复会话')
+        self._resume_tasks[bot_id] = asyncio.create_task(self._resume_once(bot_id, acc, rpc))
+
+    async def _resume_once(self, bot_id: str, acc: dict, rpc: RunnerRPC) -> None:
+        try:
+            await asyncio.sleep(_RESUME_DELAY)
+            async with self._bot_lock:
+                if (self._shutting_down or self._rpc is not rpc or not rpc.alive
+                        or self._accounts.get(bot_id) is not acc or acc['status'] != 'reconnecting'
+                        or bot_id in self._login_active):
+                    return
+                self._resume_attempts[bot_id] = time.monotonic()
+                self._login_active.add(bot_id)
+                acc.pop('last_error', None)
+                self._save_accounts()
+                await rpc.call('bot.login.resume', {'bot_id': bot_id}, timeout=10)
+        except (RuntimeError, OSError, TimeoutError):
+            if self._accounts.get(bot_id) is acc and acc['status'] == 'reconnecting':
+                self._login_active.discard(bot_id)
+                acc.update(status='offline', last_error='恢复会话失败，请重新登录')
+                self._save_accounts()
+        finally:
+            if self._resume_tasks.get(bot_id) is asyncio.current_task():
+                del self._resume_tasks[bot_id]
+
     # ---------- runner 事件入口 ----------
 
-    def _on_runner_event(self, event: dict) -> None:
+    async def _on_runner_event(self, event: dict) -> None:
         """runner 事件统一入口: 登录流程事件走状态机, 消息事件进 OneBot 管线。"""
         etype = str(event.get('event') or '').lower()
         bot_id = str(event.get('bot_id', ''))
+        acc = self._accounts.get(bot_id)
+        if not acc or acc.get('status') == 'stopped' or self._shutting_down:
+            return
         log.debug('QLinux runner 事件: bot=%s type=%s', bot_id, etype)
-
-        # 二维码缓存 (面板拉取用)
-        if etype == 'qr.code':
-            self.cache_qr(bot_id, event.get('png_base64', ''), event.get('url', ''))
-            acc = self._accounts.get(bot_id)
-            if acc:
-                acc['status'] = 'waiting_scan'
-                self._save_accounts()
-
-        # 登录状态机
-        if etype == 'login.result':
+        active = bot_id in self._login_active
+        if etype in {'qr.code', 'qr.state'}:
+            if not active or acc.get('status') not in {'waiting_scan', 'confirming', 'reconnecting'}:
+                return
+            if etype == 'qr.code':
+                if acc.get('status') != 'confirming':
+                    self.cache_qr(bot_id, event.get('png_base64', ''), event.get('url', ''))
+                    acc.update(status='waiting_scan', last_state='WaitingForScan')
+                    self._save_accounts()
+                return
             state = event.get('state')
-            error = event.get('error')
-            if not error:
-                error = {
-                    235: 'QQ 拒绝登录：Linux 协议版本过低',
-                    237: 'QQ 拒绝登录：设备环境风险（请先用官方 QQ 完成一次安全验证）',
-                }.get(state)
-            acc = self._accounts.get(bot_id)
-            if acc:
-                # BotLoginEvent 只表示鉴权阶段成功；真正可收发消息要等
-                if not event.get('success') and self._is_qr_expired(state, error):
-                    self._mark_qr_expired(bot_id, state, error)
-                else:
-                    acc['status'] = 'connecting' if event.get('success') else 'login_failed'
-                    acc['last_state'] = state
-                    if event.get('success'):
-                        acc.pop('last_error', None)
-                    else:
-                        acc['last_error'] = error or '未知登录错误'
-                        self._unbind_account(bot_id)
-                    self._save_accounts()
-            fut = self._login_waits.pop(bot_id, None)
-            if fut and not fut.done():
-                fut.set_result({'success': event.get('success'),
-                                'state': state,
-                                'error': error})
-            return
-        if etype == 'login.completed':
-            # runner 对 Login() 的最终返回值：当 InfoSync/注册在线失败时，
-            if not event.get('success'):
-                acc = self._accounts.get(bot_id)
-                if acc:
-                    error = event.get('error') or ''
-                    if self._is_qr_expired('', error) or self._is_qr_expired(
-                        acc.get('last_state'), acc.get('last_error')
-                    ):
-                        self._mark_qr_expired(bot_id, acc.get('last_state') or '', error)
-                    else:
-                        acc['status'] = 'login_failed'
-                        acc['last_error'] = error or '登录后注册在线失败'
-                        self._unbind_account(bot_id)
-                        self._save_accounts()
-            else:
-                # 某些 runner 版本只保证 login.completed 携带 UIN，
-                # 不保证 bot.online 一定先于它到达 Python 进程。
-                # 登录完成时也尝试一次绑定，作为生命周期事件的兜底。
-                acc = self._accounts.get(bot_id)
-                self._update_account_uin(bot_id, event)
-                if acc:
-                    acc['status'] = 'online'
-                    acc['last_online'] = int(time.time())
-                    self._save_accounts()
-                self._register_account(bot_id)
-            self._login_active.discard(bot_id)
-            return
-        if etype == 'bot.online':
-            self._login_active.discard(bot_id)
-            acc = self._accounts.get(bot_id)
-            uin = self._update_account_uin(bot_id, event)
-            if acc:
-                acc['status'] = 'online'
-                acc['last_online'] = int(time.time())
+            if self._finish_qr(bot_id, state):
+                return
+            status = {'WaitingForConfirm': 'confirming', '53': 'confirming',
+                      'Confirmed': 'connecting', '0': 'connecting'}.get(str(state))
+            if status and status != acc.get('status'):
+                self._qr_cache.pop(bot_id, None)
+                acc.update(status=status, last_state=state)
                 self._save_accounts()
-            adapter = getattr(self._app, 'adapter', None)
-            if adapter is not None and uin:
-                # bot_id 是面板配置编号，uin 是 OneBot 标准 self_id；两者
-                adapter.register_identity_alias(bot_id, uin)
-            # 注册动作处理器本身不需要异步 I/O。同步完成可以消除
-            # bot.online 与插件首个出站请求之间的事件循环竞态。
-            self._register_account(bot_id)
-        elif etype == 'bot.offline':
-            # 运行期间收到下线/被踢只更新为离线，不能擅自重新登录。
-            # 只有框架 shutdown 保存为 resume_pending 后，下一次启动才会恢复登录。
-            acc = self._accounts.get(bot_id)
-            reason = str(event.get('reason') or '')
-            tips = str(event.get('tips') or '')
-            if acc and not self._shutting_down:
-                acc['status'] = 'offline'
-                if reason == 'Kicked':
-                    acc['last_error'] = f'被服务器踢下线: {tips or "未提供原因"}'
-                elif reason == 'Disconnected':
-                    acc['last_error'] = '网络连接断开'
+            return
+
+        if etype in {'login.captcha', 'login.sms', 'login.new_device'}:
+            if active:
+                # 不把验证码、手机号或验证链接写入账号文件。
+                acc['status'] = etype.split('.', 1)[1]
+                self._qr_cache.pop(bot_id, None)
+                self._save_accounts()
+            return
+
+        if etype in {'login.result', 'login.completed'}:
+            # 完成事件可能先到。迟到的认证结果不能把在线状态改回连接中。
+            if not active and (acc.get('status') != 'login_failed' or event.get('success')):
+                return
+            self._qr_cache.pop(bot_id, None)
+            if not event.get('success'):
+                state, error = event.get('state'), event.get('error')
+                qr_attempt = (
+                    acc.get('status') in {'waiting_scan', 'confirming'}
+                    or acc.get('last_state') in {'WaitingForScan', 'WaitingForConfirm', '53', 53}
+                    or self._is_qr_expired(state, error)
+                )
+                if qr_attempt and self._finish_qr(bot_id, state, error):
+                    return
+                self._login_active.discard(bot_id)
+                if etype == 'login.result':
+                    acc['last_state'] = state
+                    message = {
+                        '235': 'QQ 拒绝登录，Linux 协议版本过低',
+                        '237': 'QQ 拒绝登录，请先用官方 QQ 完成设备安全验证',
+                    }.get(str(state)) or error or acc.get('last_error') or '登录鉴权失败'
+                else:
+                    message = acc.get('last_error') or error or '登录后注册在线失败'
+                # 异常文本可能含带密钥的 URL，禁止写入持久化账号状态。
+                if re.search(r'https?://|token=|password=|key=', str(message), re.I):
+                    message = '协议端登录失败，请检查签名服务和网络状态'
+                acc.update(status='login_failed', last_error=str(message)[:256])
                 self._unbind_account(bot_id)
                 self._save_accounts()
-        elif etype == 'qr.state':
-            acc = self._accounts.get(bot_id)
-            state = event.get('state')
-            if acc and self._is_qr_expired(state):
-                self._mark_qr_expired(bot_id, state)
-            elif acc and state in ('Confirmed',):
-                acc['status'] = 'confirming'
+                return
+            if etype == 'login.result':
+                acc.update(status='connecting', last_state=event.get('state'))
+                acc.pop('last_error', None)
                 self._save_accounts()
+                return
+
+        if etype in {'bot.online', 'login.completed'}:
+            self._cancel_resume(bot_id)
+            self._login_active.discard(bot_id)
+            self._qr_cache.pop(bot_id, None)
+            self._update_account_uin(bot_id, event)
+            acc.update(status='online', last_online=int(time.time()))
+            acc.pop('last_error', None)
+            acc.pop('last_state', None)
+            self._save_accounts()
+            self._register_account(bot_id)
+            return
+        if etype == 'bot.offline':
+            was_online = acc.get('status') == 'online'
+            if bot_id in self._resume_tasks and event.get('reason') == 'Disconnected':
+                return
+            self._cancel_resume(bot_id)
+            self._login_active.discard(bot_id)
+            self._qr_cache.pop(bot_id, None)
+            self._unbind_account(bot_id)
+            reason = str(event.get('reason') or '')
+            category = reason if reason in {'Disconnected', 'Kicked', 'Logout'} else 'Unknown'
+            log.warning('QLinux 账号离线，原因 %s', category)
+            acc.update(status='offline', last_offline=int(time.time()), offline_reason=category)
+            if category == 'Kicked':
+                acc['last_error'] = '被服务器踢下线，' + str(event.get('tips') or '未提供原因')[:160]
+            elif category == 'Disconnected':
+                acc['last_error'] = '网络连接断开'
+                if was_online:
+                    self._schedule_resume(bot_id, acc)
+            elif category == 'Logout':
+                acc['last_error'] = '账号已登出'
+            else:
+                acc['last_error'] = '协议端报告离线，原因未知'
+            self._save_accounts()
+            return
 
         # OneBot 事件转换 → 框架事件总线
         payload = runner_event_to_onebot(event)
         if payload:
-            task = asyncio.get_running_loop().create_task(self._ingest(payload))
-            # 保存引用，避免任务被 GC，并可在 shutdown 时统一取消。
-            self._ingest_tasks.add(task)
-            task.add_done_callback(self._ingest_tasks.discard)
+            bound_uin = str(acc.get('uin') or '') if acc else ''
+            if bound_uin and str(payload.get('self_id') or '') in ('', bot_id):
+                payload['self_id'] = bound_uin
+            # 只等待有界队列接收。插件由分发器执行，读取循环继续处理 RPC 响应。
+            await self._ingest(payload)
 
     async def _ingest(self, payload: dict) -> None:
         try:
-            payload = normalize_event(payload, str(payload.get('self_id') or '')) or dict(payload)
-            payload = normalize_message_identity(payload, str(payload.get('self_id') or ''))
-            # message_id 可能是哈希 ID，不能作为 QQ 协议消息序号。
-            sequence = int(
-                payload.get('real_seq')
-                or payload.get('message_seq')
-                or payload.get('sequence')
-                or payload.get('msg_seq')
-                or 0
-            )
-            payload.setdefault('sequence', sequence)
-            payload.setdefault('nt_msg_seq', 0)
-            payload.setdefault('peer', payload.get('group_id') or payload.get('user_id'))
-            payload.setdefault('is_group', payload.get('message_type') == 'group')
-            # 保留与原生 OneBot 相同的短期消息缓存。
-            message_id = payload.get('message_id')
-            if message_id not in (None, ''):
+            if payload.get('post_type') in ('message', 'message_sent'):
+                payload = normalize_event(payload, str(payload.get('self_id') or '')) or dict(payload)
+                # 只有消息可更新短期缓存，撤回等通知也携带 message_id。
+                sequence = normalize_int(payload.get('real_seq') or payload.get('message_seq'))
+                payload.setdefault('sequence', sequence)
+                payload.setdefault('nt_msg_seq', 0)
+                payload.setdefault('peer', payload.get('group_id') or payload.get('user_id'))
+                payload.setdefault('is_group', payload.get('message_type') == 'group')
                 self._message_cache.put(payload, str(payload.get('self_id') or ''))
-            from core.protocols.onebot.contract import Channel
-
             accepted = await self._app.ingest_event(
                 payload,
                 default_self_id=str(payload.get('self_id', '')),
@@ -635,7 +832,7 @@ class QLinuxManager:
             log.exception('QLinux 事件注入失败')
 
     @staticmethod
-    def _event_uin(event: dict) -> str:
+    def _event_uin(event: object) -> str:
         """从不同 runner 版本的生命周期事件中提取真实 QQ UIN。"""
         if not isinstance(event, dict):
             return ''
@@ -661,6 +858,7 @@ class QLinuxManager:
         current = str((acc or {}).get('uin') or '').strip()
         uin = self._event_uin(event) or current
         if acc and uin and uin != current:
+            self._unbind_account(bot_id)
             acc['uin'] = uin
             self._save_accounts()
         return uin
@@ -675,22 +873,16 @@ class QLinuxManager:
         if adapter is None:
             return False
 
-        # _registered_uins 只是管理器内存中的优化标记；适配器可能在热重载、
-        # 连接重建或其他渠道清理时丢失实际 handler，不能仅凭该集合跳过绑定。
-        local_actions = getattr(adapter, 'local_actions', {})
-        if uin in self._registered_uins and uin in local_actions:
-            adapter.register_identity_alias(bot_id, uin)
+        owner = (Channel.LAGRANGE, bot_id)
+        if adapter.has_local_route(uin, owner):
             return True
 
         async def _handler(action: str, params: dict, _bot_id=bot_id):
             return await self.handle_action(_bot_id, action, params)
 
-        from core.protocols.onebot.contract import Channel
-
-        adapter.register_local_bot(uin, _handler, channel=Channel.LAGRANGE)
-        adapter.register_identity_alias(bot_id, uin)
-        self._registered_uins.add(uin)
-        log.info('QLinux 账号 %s (bot_id=%s) 已绑定本地动作', uin, bot_id)
+        adapter.register_local_bot(uin, _handler, channel=Channel.LAGRANGE, owner=owner)
+        adapter.register_identity_alias(bot_id, uin, owner=owner)
+        log.info('QLinux 账号已绑定本地动作')
         return True
 
     async def _bind_account(self, bot_id: str) -> None:
@@ -701,61 +893,54 @@ class QLinuxManager:
 
     async def create_account(self, bot_id: str) -> dict:
         """新建 Linux 协议账号实例 (只建 runner 侧 bot, 不触发登录)。"""
-        await self.ensure_started()
-        self._rpc_or_raise()
-        await self._create_bot_on_runner(bot_id)
-        acc = {'bot_id': bot_id, 'uin': '', 'status': 'created',
-               'created_at': int(time.time()), 'last_online': 0}
-        self._accounts[bot_id] = acc
-        self._save_accounts()
-        return acc
+        def check_directory(existing: tuple[str, ...]) -> None:
+            target = self._account_path(bot_id)
+            if any(self._account_path(key) == target for key in existing):
+                raise ValueError('账号 ID 已存在')
+
+        async with self._bot_lock:
+            await asyncio.to_thread(check_directory, tuple(self._accounts))
+            await self.ensure_started()
+            await self._create_bot_on_runner(bot_id)
+            acc = {'bot_id': bot_id, 'uin': '', 'status': 'created',
+                   'created_at': int(time.time()), 'last_online': 0}
+            self._accounts[bot_id] = acc
+            await finish_before_cancel(self._save_accounts())
+            return acc
 
     async def login_qr(self, bot_id: str) -> dict:
-        """发起扫码登录。二维码通过 runner 事件 'qr.code' 推给面板。"""
-        await self.ensure_started()
-        self._rpc_or_raise()
-        if bot_id not in self._accounts:
-            await self.create_account(bot_id)
-        if bot_id in self._login_active:
-            return {'started': False, 'already_running': True}
-        acc = self._accounts[bot_id]
-        acc['status'] = 'waiting_scan'
-        self._save_accounts()
-        fut: asyncio.Future = asyncio.get_running_loop().create_future()
-        self._login_waits[bot_id] = fut
-        self._login_active.add(bot_id)
-        try:
-            result = await self._call_runner('bot.login.qr', {'bot_id': bot_id}, timeout=10)
-        except Exception:
-            self._login_waits.pop(bot_id, None)
-            self._login_active.discard(bot_id)
-            raise
-        return result
+        return await self._login(bot_id, 'qr', {})
 
     async def login_password(self, bot_id: str, uin: int, password: str) -> dict:
-        """账密登录。可能触发 captcha/sms 事件, 由面板引导用户提交。"""
-        await self.ensure_started()
-        self._rpc_or_raise()
+        return await self._login(bot_id, 'password', {'uin': uin, 'password': password})
+
+    async def _login(self, bot_id: str, method: str, params: dict) -> dict:
         if bot_id not in self._accounts:
             await self.create_account(bot_id)
-        if bot_id in self._login_active:
-            return {'started': False, 'already_running': True}
-        acc = self._accounts[bot_id]
-        acc['uin'] = str(uin)
-        acc['status'] = 'password_login'
-        self._save_accounts()
-        fut: asyncio.Future = asyncio.get_running_loop().create_future()
-        self._login_waits[bot_id] = fut
-        self._login_active.add(bot_id)
-        try:
-            result = await self._call_runner(
-                'bot.login.password', {'bot_id': bot_id, 'uin': uin, 'password': password},
-                timeout=15)
-        except Exception:
-            self._login_waits.pop(bot_id, None)
-            self._login_active.discard(bot_id)
-            raise
-        return result
+        async with self._bot_lock:
+            await self.ensure_started()
+            acc = self._accounts[bot_id]
+            if bot_id in self._login_active or bot_id in self._resume_tasks or acc.get('status') == 'online':
+                return {'started': False, 'already_running': True}
+            # v1.1.0 的 bot.stop 会从 runner 的实例表移除账号。
+            if bot_id not in self._runner_bots:
+                await self._create_bot_on_runner(bot_id)
+            self._unbind_account(bot_id)
+            self._qr_cache.pop(bot_id, None)
+            acc.pop('last_state', None)
+            acc.pop('last_error', None)
+            if 'uin' in params:
+                acc['uin'] = str(params['uin'])
+            acc['status'] = 'waiting_scan' if method == 'qr' else 'password_login'
+            self._save_accounts()
+            self._login_active.add(bot_id)
+            try:
+                return await self._call_runner(f'bot.login.{method}', {'bot_id': bot_id, **params}, timeout=15)
+            except (Exception, asyncio.CancelledError):
+                self._login_active.discard(bot_id)
+                acc.update(status='login_failed', last_error='登录请求失败，请检查协议端和签名服务状态')
+                self._save_accounts()
+                raise
 
     async def submit_captcha(self, bot_id: str, ticket: str, randstr: str = '') -> dict:
         return await self._call_runner(
@@ -767,54 +952,60 @@ class QLinuxManager:
         return await self._call_runner('bot.submit.sms', {'bot_id': bot_id, 'code': code})
 
     async def stop_account(self, bot_id: str) -> dict:
-        await self.ensure_started()
-        self._rpc_or_raise()
-        self._login_active.discard(bot_id)
-        login_wait = self._login_waits.pop(bot_id, None)
-        if login_wait and not login_wait.done():
-            login_wait.cancel()
-        result = await self._call_runner('bot.stop', {'bot_id': bot_id})
+        async with self._bot_lock:
+            return await self._stop_account(bot_id)
+
+    async def _stop_account(self, bot_id: str) -> dict:
         acc = self._accounts.get(bot_id)
-        if acc:
-            acc['status'] = 'stopped'
-            self._save_accounts()
-        uin = str(acc.get('uin', '')) if acc else ''
-        if uin and uin in self._registered_uins:
-            adapter = getattr(self._app, 'adapter', None)
-            if adapter:
-                adapter.unregister_local_bot(uin)
-                adapter.unregister_identity_alias(bot_id)
-            self._registered_uins.discard(uin)
-        return result
+        if not acc:
+            raise ValueError('账号不存在')
+        self._cancel_resume(bot_id)
+        self._resume_attempts.pop(bot_id, None)
+        self._login_active.discard(bot_id)
+        self._qr_cache.pop(bot_id, None)
+        acc['status'] = 'stopped'
+        self._unbind_account(bot_id)
+        await finish_before_cancel(self._save_accounts())
+        if self.running and bot_id in self._runner_bots:
+            await self._rpc_or_raise().call('bot.stop', {'bot_id': bot_id}, timeout=10)
+        self._runner_bots.discard(bot_id)
+        return {'stopped': True}
 
     async def delete_account(self, bot_id: str) -> dict:
-        """停掉并删除 keystore (彻底移除账号)。"""
-        with contextlib.suppress(Exception):
-            await self.stop_account(bot_id)
-        self._accounts.pop(bot_id, None)
-        self._save_accounts()
-        bot_dir = self._data_dir / 'bots' / bot_id
-        if bot_dir.is_dir():
-            import shutil
-            shutil.rmtree(bot_dir, ignore_errors=True)
-        return {'deleted': True}
+        """只清理已登记且已下线的账号目录。"""
+        async with self._bot_lock:
+            bot_dir = await asyncio.to_thread(self._account_path, bot_id)
+            await self._stop_account(bot_id)
+            if await asyncio.to_thread(bot_dir.is_dir):
+                await finish_in_thread(shutil.rmtree, bot_dir)
+            self._accounts.pop(bot_id)
+            await finish_before_cancel(self._save_accounts())
+            return {'deleted': True}
 
     def list_accounts(self) -> list[dict]:
-        return [dict(a) for a in self._accounts.values()]
+        accounts = [dict(a) for a in self._accounts.values()]
+        if not self.running:
+            for account in accounts:
+                if account.get('status') in _RESUMABLE:
+                    account['status'] = 'resume_pending'
+        return accounts
 
-    def get_qr_image(self, bot_id: str) -> str | None:
+    def get_qr_image(self, bot_id: str) -> dict | None:
         """最近一次二维码 (base64 PNG); 由 runner 事件缓存。"""
-        return getattr(self, '_qr_cache', {}).get(bot_id)
+        return self._qr_cache.get(bot_id)
 
     def cache_qr(self, bot_id: str, png_b64: str, url: str) -> None:
-        if not hasattr(self, '_qr_cache'):
-            self._qr_cache = {}
         self._qr_cache[bot_id] = {'png_base64': png_b64, 'url': url, 'ts': int(time.time())}
 
     # ---------- OneBot 动作映射 (插件 call_api 走到这里) ----------
 
     async def handle_action(self, bot_id: str, action: str, params: dict) -> dict | None:
         try:
+            if action == 'get_msg':
+                # 缓存读取不需要启动协议端。
+                scope = str(self._accounts.get(bot_id, {}).get('uin') or bot_id)
+                cached = self._message_cache.get(normalize_int(params.get('message_id')), scope)
+                return action_ok(cached) if cached else action_failed('消息不存在', 1404)
             # runner 可能在两次动作之间退出；先走统一启动/恢复路径，
             # 避免 `_rpc` 暂时为空时绕过自动重启。
             await self.ensure_started()
@@ -826,15 +1017,29 @@ class QLinuxManager:
                 result = await self._call_runner('msg.send.segments', {
                     'bot_id': bot_id, target_key: int(params.get(param_key, 0)),
                     'segments': await self._ob_to_segments(segs)})
-                sequence = int((result or {}).get('sequence', 0) or 0)
-                target_id = int(params.get(param_key, 0) or 0)
-                uin = int(self._accounts.get(bot_id, {}).get('uin', 0) or 0)
-                message_id = build_message_id(
-                    sequence,
-                    group_id=target_id if action == 'send_group_msg' else None,
-                    peer_id=target_id,
-                    self_id=uin,
-                )
+                response = result if isinstance(result, dict) else {}
+                sequence = normalize_int(response.get('sequence') or response.get('seq'))
+                target_id = normalize_int(params.get(param_key))
+                scope = str(self._accounts.get(bot_id, {}).get('uin') or bot_id)
+                is_group = action == 'send_group_msg'
+                message_id = normalize_int(response.get('message_id'))
+                if sequence and not message_id:
+                    message_id = build_message_id(
+                        sequence,
+                        group_id=target_id if is_group else None,
+                        peer_id=target_id,
+                        self_id=normalize_int(scope),
+                    )
+                if message_id:
+                    sent = normalize_event({
+                        'post_type': 'message_sent', 'self_id': scope,
+                        'message_type': 'group' if is_group else 'private',
+                        'group_id': target_id if is_group else None,
+                        'target_id': target_id, 'user_id': normalize_int(scope),
+                        'message': segs, 'message_id': message_id, 'message_seq': sequence,
+                    })
+                    if sent:
+                        self._message_cache.put(sent, scope)
                 return action_ok({'message_id': message_id, 'seq': sequence})
             if action == 'send_packet':
                 cmd = str(params.get('cmd') or '').strip()
@@ -1038,21 +1243,16 @@ class QLinuxManager:
                 rpc_params['bot_id'] = bot_id
                 result = await self._call_runner(method, rpc_params)
                 return action_ok(result or {})
-            if action == 'get_msg':
-                try:
-                    message_id = int(params.get('message_id', 0))
-                except (TypeError, ValueError):
-                    message_id = 0
-                uin = str(self._accounts.get(bot_id, {}).get('uin', ''))
-                cached = self._message_cache.get(message_id, uin)
-                return action_ok(cached) if cached else action_failed('消息不存在', 1404)
             if action == 'delete_msg':
-                scope = str(self._accounts.get(bot_id, {}).get('uin', ''))
+                scope = str(self._accounts.get(bot_id, {}).get('uin') or bot_id)
                 sequence = self._message_sequence(bot_id, params)
-                cached = self._message_cache.get(sequence, scope) or {}
-                group_uin = params.get('group_id') or cached.get('group_id')
+                original_id = normalize_int(params.get('message_id') or params.get('messageId'))
+                cached = self._message_cache.get(original_id, scope) if original_id else self._message_cache.by_sequence(sequence, scope)
+                if sequence <= 0:
+                    return action_failed('缺少有效的消息序号', 1400)
+                recall_group = params.get('group_id') or (cached or {}).get('group_id')
                 result = await self._call_runner('msg.recall', {
-                    'bot_id': bot_id, 'group_uin': group_uin, 'sequence': sequence})
+                    'bot_id': bot_id, 'group_uin': recall_group, 'sequence': sequence})
                 return action_ok(result or {'message_id': sequence})
             # 将未在此处特化的 OneBot 动作交给 runner 通用分发。
             # 新版 QLinux runner 可能已支持扩展接口，不能在适配层提前拒绝。
@@ -1078,11 +1278,11 @@ class QLinuxManager:
 
     def _message_sequence(self, bot_id: str, params: dict) -> int:
         """解析消息 ID 对应的原始序号。"""
-        values = [params.get(key) for key in (
-            'msg_seq', 'msgSeq', 'message_seq', 'messageSeq',
-            'real_seq', 'realSeq', 'sequence', 'seq',
-            'message_id', 'messageId',
-        ) if params.get(key) not in (None, '', 0, '0')]
+        for key in ('msg_seq', 'msgSeq', 'message_seq', 'messageSeq', 'real_seq', 'realSeq', 'sequence', 'seq'):
+            explicit = normalize_int(params.get(key))
+            if explicit:
+                return explicit
+        values = [params.get('message_id'), params.get('messageId')]
         requested_id = 0
         for requested in values:
             try:
@@ -1096,12 +1296,12 @@ class QLinuxManager:
             if candidate:
                 requested_id = candidate
                 break
-        scope = str(self._accounts.get(bot_id, {}).get('uin', ''))
+        scope = str(self._accounts.get(bot_id, {}).get('uin') or bot_id)
         cached = self._message_cache.get(requested_id, scope) or {}
         value = next((cached.get(key) for key in (
             'real_seq', 'realSeq', 'message_seq', 'messageSeq',
             'msg_seq', 'msgSeq', 'sequence',
-        ) if cached.get(key) not in (None, '', 0, '0')), requested_id)
+        ) if cached.get(key) not in (None, '', 0, '0')), 0 if cached else requested_id)
         try:
             return int(str(value).strip() or 0)
         except (TypeError, ValueError):
@@ -1115,3 +1315,4 @@ class QLinuxManager:
 
     async def _create_bot_on_runner(self, bot_id: str) -> None:
         await self._call_runner('bot.create', {'bot_id': bot_id}, timeout=30)
+        self._runner_bots.add(bot_id)

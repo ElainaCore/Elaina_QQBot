@@ -12,10 +12,12 @@ from web.tools._updater.handlers import (
     handle_test_mirrors,
     handle_upload_update,
     set_context,
+    shutdown,
 )
 
 __all__ = [
     'set_context',
+    'shutdown',
     'handle_get_changelog',
     'handle_get_current_version',
     'handle_check_update',

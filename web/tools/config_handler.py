@@ -1,16 +1,19 @@
 """配置文件管理 — settings.yaml 读写 (OneBot)"""
 
-import copy
+import json
+import logging
+import math
 import os
 
+import yaml
 from aiohttp import web
 
-from core.services.files import read_text, run_sync, write_text
+from core.services.files import read_text, run_sync
 from web.protocol import error, json_body, ok
 
+log = logging.getLogger('ElainaQQ.web.config')
 _base_dir = ''
 _app = None
-_ALLOWED = ('settings',)
 
 
 def set_context(app_instance, base_dir: str):
@@ -23,19 +26,18 @@ def _config_dir():
     return os.path.join(_base_dir, 'config')
 
 
-def _read_settings_sync(path: str):
-    import yaml
-
-    with open(path, encoding='utf-8') as file:
-        return yaml.safe_load(file.read()) or {}
-
-
 def _public_settings(parsed: dict) -> dict:
     """返回不含密码摘要和 API 密钥的表单配置快照。"""
-    result = copy.deepcopy(parsed) if isinstance(parsed, dict) else {}
+    # YAML 日期等扩展标量仅在表单中转换为字符串，源码仍保持原样。
+    try:
+        result = json.loads(json.dumps(parsed, ensure_ascii=False, default=str, allow_nan=False)) if isinstance(parsed, dict) else {}
+    except (ValueError, TypeError, RecursionError):
+        return {}
     web_settings = result.get('web')
     if isinstance(web_settings, dict):
         web_settings.pop('admin_password', None)
+    if isinstance(result.get('qlinux'), dict):
+        result['qlinux'].pop('sign_server', None)
     # 可视化面板的布尔开关用 !!value 渲染；键缺失会显示为关，
     embedded = result.setdefault('embedded_qq', {})
     if not isinstance(embedded, dict):
@@ -47,7 +49,7 @@ def _public_settings(parsed: dict) -> dict:
 
 def _set_path(target: dict, path: str, value):
     parts = [part for part in str(path).split('.') if part]
-    if len(parts) != 2 or parts[0] not in {'server', 'web', 'owner', 'embedded_qq', 'logging', 'pip'}:
+    if len(parts) != 2 or parts[0] not in {'server', 'web', 'owner', 'embedded_qq', 'qlinux', 'logging', 'pip'}:
         raise ValueError(f'不允许修改配置项: {path}')
     section, key = parts
     target.setdefault(section, {})
@@ -57,6 +59,7 @@ def _set_path(target: dict, path: str, value):
         'server': {'host', 'port'},
         'web': {'trust_forwarded_headers', 'trusted_proxies', 'framework_name', 'favicon_url'},
         'owner': {'ids'},
+        'qlinux': {'enabled', 'sign_server', 'sign_health_path', 'resume_on_disconnect'},
         'embedded_qq': {'enabled', 'bridge_port_start', 'command', 'qq_path', 'windows_hook_launch', 'packet_backend', 'packet_verbose', 'packet_o3_hook', 'data_dir', 'headless', 'single_process', 'rss_target_mb', 'swap_reclaim', 'self_message_enabled'},
         'logging': {'dir', 'insert_interval', 'max_batch_size', 'max_queue_entries', 'retention_days', 'wal_mode'},
         'pip': {'auto_install', 'mirror'},
@@ -67,6 +70,8 @@ def _set_path(target: dict, path: str, value):
     boolean_fields = {
         ('web', 'trust_forwarded_headers'),
         ('embedded_qq', 'enabled'),
+        ('qlinux', 'enabled'),
+        ('qlinux', 'resume_on_disconnect'),
         ('embedded_qq', 'packet_verbose'),
         ('embedded_qq', 'packet_o3_hook'),
         ('embedded_qq', 'headless'),
@@ -93,6 +98,8 @@ def _set_path(target: dict, path: str, value):
         ('web', 'framework_name'),
         ('web', 'favicon_url'),
         ('embedded_qq', 'command'),
+        ('qlinux', 'sign_server'),
+        ('qlinux', 'sign_health_path'),
         ('embedded_qq', 'qq_path'),
         ('embedded_qq', 'packet_backend'),
         ('embedded_qq', 'data_dir'),
@@ -105,11 +112,15 @@ def _set_path(target: dict, path: str, value):
     elif (section, key) in integer_fields:
         if isinstance(value, bool):
             raise ValueError(f'{path} 必须是整数')
+        if isinstance(value, float) and not value.is_integer():
+            raise ValueError(f'{path} 必须是整数')
         value = int(value)
     elif (section, key) in number_fields:
         if isinstance(value, bool):
             raise ValueError(f'{path} 必须是数字')
         value = float(value)
+        if not math.isfinite(value):
+            raise ValueError(f'{path} 必须是有限数值')
     elif (section, key) == ('web', 'trusted_proxies'):
         if not isinstance(value, (str, list)):
             raise ValueError(f'{path} 必须是逗号分隔字符串或数组')
@@ -143,101 +154,78 @@ def _set_path(target: dict, path: str, value):
         value = [str(item).strip() for item in value if str(item).strip()]
     if section == 'web' and key == 'favicon_url':
         value = str(value).strip()
+    if section == 'qlinux' and key in {'sign_server', 'sign_health_path'}:
+        from core.runtime.qlinux.signing import SignService
+
+        value = value.strip()
+        if key == 'sign_health_path':
+            SignService.health_path(value)
+        elif value:
+            SignService.parse(value, target[section].get('sign_health_path', 'health'))
     target[section][key] = value
 
 
-async def _save_parsed_settings(parsed: dict):
-    import yaml
-
-    cdir = _config_dir()
-    path = os.path.join(cdir, 'settings.yaml')
-    original = await read_text(path) if os.path.exists(path) else ''
-    if original:
-        await write_text(path + '.bak', original)
-    content = yaml.safe_dump(parsed, allow_unicode=True, sort_keys=False, default_flow_style=False)
-    await write_text(path, content)
+async def _write_settings(update: dict | str) -> dict:
     from core.foundation.config import cfg
-    if not await run_sync(cfg.reload, 'settings'):
-        return error('配置已保存，但重新读取失败；框架继续使用旧配置', status=500)
-    applied = await _app.apply_config('settings') if _app else {'restart_required': []}
+
+    if isinstance(update, str):
+        return await cfg.set_text_async('settings', update, backup=True)
+
+    def apply_patch(parsed: dict) -> None:
+        for key, value in update.items():
+            _set_path(parsed, key, value)
+
+    return await cfg.update_file_async('settings', apply_patch, backup=True)
+
+
+async def _save_settings(update: dict | str):
+    try:
+        parsed = await _write_settings(update)
+    except FileNotFoundError:
+        return error('settings.yaml 不存在', status=404)
+    except (TypeError, ValueError, OverflowError, yaml.YAMLError) as exc:
+        return error(str(exc), status=400)
+    except OSError:
+        return error('配置写入失败，原配置已保留', status=500)
+
+    try:
+        applied = await _app.apply_config('settings') if _app else {'restart_required': []}
+    except Exception:
+        log.exception('settings.yaml 已保存，但热加载失败')
+        return error('配置已保存，但热加载失败，请检查框架日志', status=500, saved=True)
     restart_required = applied.get('restart_required', [])
     message = '配置已保存；部分字段需重启生效' if restart_required else '配置已保存并应用'
-    return ok(message=message, restart_required=restart_required, values=_public_settings(parsed))
+    return ok(message=message, restart_required=restart_required, values=await run_sync(_public_settings, parsed))
 
 
 async def handle_get_config(request: web.Request):
-    cdir = _config_dir()
-    result = {'settings': ''}
-    for name in _ALLOWED:
-        path = os.path.join(cdir, f'{name}.yaml')
-        if os.path.exists(path):
-            result[name] = await read_text(path)
-            if name == 'settings':
-                try:
-                    parsed = await run_sync(_read_settings_sync, path)
-                    result['values'] = _public_settings(parsed)
-                except Exception:
-                    result['values'] = {}
-    return ok(**result)
+    path = os.path.join(_config_dir(), 'settings.yaml')
+    try:
+        raw = await read_text(path)
+    except FileNotFoundError:
+        return ok(settings='', values={})
+    try:
+        # 可视化表单与源码使用同一份文件快照。
+        parsed = await run_sync(yaml.safe_load, raw)
+        values = await run_sync(_public_settings, parsed)
+    except (yaml.YAMLError, RecursionError):
+        values = {}
+    return ok(settings=raw, values=values)
 
 
 async def handle_save_visual_config(request: web.Request):
-    import yaml
-
     body = await json_body(request)
     patch = body.get('patch')
     if not isinstance(patch, dict):
         return error('可视化配置必须是对象')
-    path = os.path.join(_config_dir(), 'settings.yaml')
-    if not os.path.exists(path):
-        return error('settings.yaml 不存在', status=404)
-    try:
-        parsed = await run_sync(_read_settings_sync, path)
-        if not isinstance(parsed, dict):
-            return error('配置根节点必须是对象')
-        for key, value in patch.items():
-            _set_path(parsed, key, value)
-        return await _save_parsed_settings(parsed)
-    except (TypeError, ValueError, yaml.YAMLError) as exc:
-        return error(str(exc), status=400)
-    except Exception as exc:
-        return error(str(exc), status=500)
+    return await _save_settings(patch)
 
 
 async def handle_save_config(request: web.Request):
     body = await json_body(request)
-    try:
-        file_name = body.get('file', '')
-        content = body.get('content', '')
-        if file_name not in _ALLOWED:
-            return error('无效的配置文件名')
-        if not content:
-            return error('内容不能为空')
-
-        # 校验 YAML 合法
-        import yaml
-
-        try:
-            parsed = await run_sync(yaml.safe_load, content)
-        except yaml.YAMLError as e:
-            return error(f'YAML 格式错误: {e}')
-        if not isinstance(parsed, dict):
-            return error('YAML 根节点必须是对象')
-
-        if file_name == 'settings':
-            return await _save_parsed_settings(parsed)
-        cdir = _config_dir()
-        path = os.path.join(cdir, f'{file_name}.yaml')
-        if os.path.exists(path):
-            original = await read_text(path)
-            await write_text(path + '.bak', original)
-        await write_text(path, content)
-        from core.foundation.config import cfg
-        if not await run_sync(cfg.reload, file_name):
-            return error('配置已保存，但重新读取失败；框架继续使用旧配置', status=500)
-        result = await _app.apply_config(file_name) if _app else {'restart_required': []}
-        restart_required = result.get('restart_required', [])
-        message = '配置已保存；部分字段需重启生效' if restart_required else '配置已保存并应用'
-        return ok(message=message, restart_required=restart_required)
-    except Exception as e:
-        return error(str(e), status=500)
+    if body.get('file') != 'settings':
+        return error('无效的配置文件名')
+    content = body.get('content')
+    if not isinstance(content, str) or not content.strip():
+        return error('配置内容必须是非空字符串')
+    return await _save_settings(content)

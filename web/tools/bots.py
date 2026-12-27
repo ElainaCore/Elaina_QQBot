@@ -9,6 +9,7 @@ from aiohttp import web
 
 from core.foundation.config import cfg
 from core.plugins import get_api
+from core.protocols.onebot.contract import Channel
 from web.protocol import error, json_body, ok
 from web.tools import _common
 
@@ -54,7 +55,7 @@ async def handle_get_bots(request: web.Request):
     # offline QQ account disappears from the panel after the create request.
     adapter_bots = api.bot_accounts() if api else []
     manager = getattr(_app, 'embedded_qq', None)
-    embedded_bots = manager.list_bots() if manager else []
+    embedded_bots = await _common.embedded_bots(manager)
 
     def account_keys(item: dict) -> set[str]:
         return {
@@ -68,7 +69,8 @@ async def handle_get_bots(request: web.Request):
     for embedded in embedded_bots:
         embedded_keys = account_keys(embedded)
         match_index = next(
-            (index for index, item in enumerate(remaining) if embedded_keys & account_keys(item)),
+            (index for index, item in enumerate(remaining)
+             if item.get('channel') == Channel.EMBEDDED and embedded_keys & account_keys(item)),
             None,
         )
         if match_index is None:
@@ -79,16 +81,20 @@ async def handle_get_bots(request: web.Request):
         # any live adapter fields (aliases, channel and connection state).
         bots.append({**adapter_item, **embedded})
     bots.extend(remaining)
+    bridges: list[dict] = getattr(_app, 'hook_bridges', lambda: [])()
+    bridge_pids = {str(bridge.get('uin')): bridge.get('pid') for bridge in bridges}
     for item in bots:
         self_id = str(item.get('self_id') or item.get('bot_qq') or item.get('qq') or '')
-        info = await _login_info(self_id)
+        if item.get('channel') == Channel.INJECTED:
+            item.update(pid=bridge_pids.get(self_id), connection_type='QQ 注入')
+        info = await _login_info(self_id) if item.get('connected', True) else {}
         item['name'] = str(info.get('nickname') or item.get('name') or self_id)
         item['user_id'] = info.get('user_id') or item.get('user_id') or self_id
         item['bot_qq'] = self_id
         item['qq'] = self_id
         item['avatar'] = _avatar(self_id)
         item['connected'] = bool(item.get('connected', True))
-        item['enabled'] = item['connected']
+        item.setdefault('enabled', item['connected'])
     return ok(bots=bots)
 
 
@@ -119,8 +125,10 @@ async def handle_create_embedded_bot(request: web.Request):
     bot_id = str(body.get('bot_id') or body.get('uin') or '').strip()
     if not bot_id:
         return error('缺少 bot_id')
-    if os.name == 'nt' and str(body.get('runtime_mode') or '') != 'hookqq':
-        return error('Windows 内置账号必须使用 HookQQ 模式')
+    if not manager.enabled:
+        return error('内置 QQ 已禁用')
+    if str(body.get('runtime_mode') or '') not in {'', 'embedded', 'hookqq'}:
+        return error('内置账号接入方式无效')
     try:
         bot = await manager.create_bot(
             bot_id,
@@ -128,13 +136,14 @@ async def handle_create_embedded_bot(request: web.Request):
             str(body.get('uin') or ''),
             str(body.get('qq_version_key') or ''),
             bool(body.get('force_quick_login', False)),
+            str(body.get('qq_path') or '').strip(),
         )
     except ValueError as exc:
         return error(str(exc))
     if os.name == 'nt' and not bool(cfg.get('settings', 'embedded_qq.windows_hook_launch', False)):
-        # 这是用户显式选择内置 HookQQ 的时刻；普通注入流程不会修改此项，
-        cfg.set_value('settings', 'embedded_qq.windows_hook_launch', True)
-    return ok(bot=next(item for item in manager.list_bots() if item['bot_id'] == bot.bot_id))
+        # 只有显式创建内置账号时才启用该启动模式。
+        await cfg.set_value_async('settings', 'embedded_qq.windows_hook_launch', True)
+    return ok(bot=next(item for item in await _common.embedded_bots(manager) if item['bot_id'] == bot.bot_id))
 
 
 async def handle_set_embedded_version(request: web.Request):
@@ -149,7 +158,7 @@ async def handle_set_embedded_version(request: web.Request):
         )
     except ValueError as exc:
         return error(str(exc))
-    payload = next(item for item in manager.list_bots() if item['bot_id'] == bot.bot_id)
+    payload = next(item for item in await _common.embedded_bots(manager) if item['bot_id'] == bot.bot_id)
     return ok(bot=payload)
 
 
@@ -165,7 +174,7 @@ async def handle_set_embedded_quick_login(request: web.Request):
         )
     except ValueError as exc:
         return error(str(exc))
-    payload = next(item for item in manager.list_bots() if item['bot_id'] == bot.bot_id)
+    payload = next(item for item in await _common.embedded_bots(manager) if item['bot_id'] == bot.bot_id)
     return ok(bot=payload)
 
 
@@ -176,12 +185,12 @@ async def handle_start_embedded_bot(request: web.Request):
     if not manager or not bot_id:
         return error('参数错误')
     bot = await manager.start(bot_id)
-    payload = next(item for item in manager.list_bots() if item['bot_id'] == bot_id)
+    payload = next(item for item in await _common.embedded_bots(manager) if item['bot_id'] == bot_id)
     if bot.status == 'not_installed':
         return ok(
             started=False,
             code='qq_not_installed',
-            message='请先在机器人页面安装 QQ',
+            message=bot.error or '请先在接入中心的“内置 QQ”页安装 QQ',
             bot=payload,
         )
     if bot.status == 'error':
@@ -215,7 +224,7 @@ async def handle_delete_embedded_bot(request: web.Request):
 
 async def handle_get_embedded_status(request: web.Request):
     manager = getattr(_app, 'embedded_qq', None)
-    return ok(bots=manager.list_bots() if manager else [], enabled=bool(manager))
+    return ok(bots=await _common.embedded_bots(manager), enabled=bool(manager))
 
 
 async def handle_refresh_embedded_qr(request: web.Request):

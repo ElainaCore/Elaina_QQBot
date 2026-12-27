@@ -33,6 +33,11 @@ def _as_bool(value: Any, default: bool = False) -> bool:
     return bool(value)
 
 
+def _segment_type(value: str) -> str:
+    name = value.strip().lower()
+    return 'record' if name in {'voice', 'audio'} else name
+
+
 def parse_cq_message(value: str) -> list[dict]:
     """将 CQ 字符串解析为 OneBot 消息段，并保留周围文本。"""
     segments: list[dict] = []
@@ -46,7 +51,7 @@ def parse_cq_message(value: str) -> list[dict]:
                 continue
             key, separator, raw = item.partition('=')
             data[key] = _cq_decode(raw if separator else '')
-        segments.append({'type': match.group(1), 'data': data})
+        segments.append({'type': _segment_type(match.group(1)), 'data': data})
         offset = match.end()
     if offset < len(value):
         segments.append({'type': 'text', 'data': {'text': _cq_decode(value[offset:])}})
@@ -68,11 +73,9 @@ def normalize_message(message: Any, *, auto_escape: bool = False) -> list[dict]:
             if segment is not None:
                 normalized.append({'type': 'text', 'data': {'text': str(segment)}})
             continue
-        segment_type = str(segment.get('type') or '').strip().lower()
+        segment_type = _segment_type(str(segment.get('type') or ''))
         if not segment_type:
             continue
-        if segment_type in {'voice', 'audio'}:
-            segment_type = 'record'
         data = segment.get('data')
         if isinstance(data, dict):
             normalized_data = dict(data)
@@ -88,8 +91,13 @@ def normalize_message(message: Any, *, auto_escape: bool = False) -> list[dict]:
 
 
 def message_to_cq(message: Any) -> str:
+    return segments_to_cq(normalize_message(message))
+
+
+def segments_to_cq(segments: list[dict]) -> str:
+    """编码已规范化的消息段，避免再次构造消息数组。"""
     parts = []
-    for segment in normalize_message(message):
+    for segment in segments:
         segment_type = segment['type']
         data = segment['data']
         if segment_type == 'text':

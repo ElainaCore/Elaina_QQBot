@@ -14,6 +14,7 @@
 
 ## 特性
 
+- 框架使用一个 `asyncio` 事件循环调度网络、插件和管理面板。同一会话按顺序处理，不同会话可并发执行。
 - 四种接入统一进入同一事件管线，插件不再感知渠道差异。
 - 支持群聊、私聊、自身消息、通知、请求和元事件。
 - 支持多账号路由、插件热重载、Web 管理和日志持久化。
@@ -21,7 +22,7 @@
 
 ## 快速开始
 
-环境要求：Python 3.11+、Git，以及当前系统可运行的 QQ 环境。
+仓库部署需要 Git 和 Python 3.11+。可以用 Windows 的 `start.bat` 或 Linux 的 `bash start.sh` 自动准备环境。外部 OneBot 和 QLinux 可独立运行，只有本地客户端接入需要桌面 QQ。
 
 ```bash
 git clone https://github.com/ElainaCore/Elaina_QQBot.git ElainaQQ
@@ -32,7 +33,7 @@ python main.py
 
 启动后访问 [http://localhost:5201/web/](http://localhost:5201/web/)，首次管理密码会写入 `config/settings.yaml`。
 
-配置文件由 `config/*.example.yaml` 自动生成，字段说明只保留在对应 YAML 中。
+配置文件由 `config/*.example.yaml` 自动生成。详见[Windows 与 Linux 接入指南](docs/QQ_ACCESS.md)，包括内置 QQ 安装、旧版本切换、签名服务配置和排错步骤。
 
 ### 框架与扩展依赖
 
@@ -85,7 +86,7 @@ async def say_hello(event, match):
     await event.reply('你好！')
 ```
 
-插件只应从 `core.plugins` 导入公开能力，保存 Python 文件后会自动热重载。
+插件只应从 `core.plugins` 导入公开能力，保存 Python 文件后会自动热重载。处理器中请使用异步网络和文件接口。遇到只能同步调用的阻塞函数，可以从 `core.plugins` 导入 `run_sync`，通过 `await run_sync(func, *args)` 在工作线程中执行。
 
 ## 文档
 

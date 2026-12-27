@@ -1,7 +1,7 @@
 """异步插件公开接口。"""
 
 from core.foundation.config import cfg as config
-from core.foundation.logging import PLUGIN, get_logger, report_error
+from core.foundation.logging import PLUGIN, get_logger, report_error, report_error_async
 from core.plugins._runtime import get_application as get_app
 from core.plugins.context import PluginContext, current_plugin
 from core.plugins.decorators import (
@@ -54,6 +54,7 @@ __all__ = [
     'read_json',
     'read_text',
     'report_error',
+    'report_error_async',
     'register_page',
     'register_route',
     'run_sync',

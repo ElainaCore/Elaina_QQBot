@@ -34,7 +34,7 @@ embedded_qq:
     process: false
     container: false
     js: false
-  data_dir: "data/qq"                          # QQ 客户端、安装包和各账号数据统一目录
+  data_dir: "data/qq"                          # 各账号会话目录，安装包及客户端固定在 data/qq 下
   headless: true                                # 是否以无界面模式启动 QQ
   single_process: false                         # Windows 可选：合并 Chromium 子进程
   rss_target_mb: 400                            # Linux 单账号 RSS 目标；0 表示仅回收文件页
@@ -45,11 +45,12 @@ embedded_qq:
 
 # QLinux 渠道
 qlinux:
-  enabled: true                                 # 默认启用 (面板"接入中心"-> QLinux 协议端)
-  # Linux 协议签名服务器 (可换任意兼容端)。推荐自建 Go 签名端
-  # (见 qqsign 仓库 lagrange/sign-server-go/)，它支持 /health 探测，
-  # 签名卡顿时只让单个请求失败，不会像旧 Python 端那样退出进程导致全部账号掉线。
-  sign_server: "https://esign.linsur.cn/"
+  enabled: true                                 # 启用接入入口。协议端需在面板的“接入中心 → QLinux 协议端”手动下载
+  # 只使用可信、获授权的 Linux 协议服务。可用环境变量 ELAINAQQ_SIGN_SERVER 覆盖。
+  # 允许服务根地址或完整 /api/sign/46494 地址。协议构建号独立于桌面 QQ。
+  sign_server: ""                               # 留空时不启动协议端，也不会把数据发到默认公网服务
+  sign_health_path: "health"                   # 相对服务根路径，/ 开头则相对站点根路径，空字符串关闭
+  resume_on_disconnect: true                  # 仅在网络断开时尝试一次，主动退出或被踢不会重登
 
 # 日志配置
 logging:

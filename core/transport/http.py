@@ -2,18 +2,16 @@
 
 import asyncio
 import contextlib
-import inspect
 import ipaddress
-import json
 import time
 from collections.abc import Callable
 
 from aiohttp import web
 
-from core.foundation.branding import public_text
 from core.foundation.config import cfg
 from core.foundation.logging import SYSTEM, get_logger
-from core.protocols.onebot.connection import ConnType
+from core.foundation.tasks import invoke_callback
+from core.protocols.onebot.connection import ConnType, close_websockets, iter_ws_events
 from core.protocols.onebot.contract import Channel
 
 log = get_logger(SYSTEM, 'HTTP')
@@ -67,7 +65,7 @@ class HttpServer:
     def init_app(self):
         """初始化 aiohttp 应用"""
         self._app = web.Application(
-            middlewares=[self._metrics_middleware, self._public_response_middleware],
+            middlewares=[self._metrics_middleware],
             client_max_size=_MAX_REQUEST_SIZE,
         )
 
@@ -94,31 +92,6 @@ class HttpServer:
             self._request_active = max(0, self._request_active - 1)
             self._request_total += 1
 
-    @staticmethod
-    @web.middleware
-    async def _public_response_middleware(request: web.Request, handler):
-        """清除公开文本响应中的底层依赖实现名称。"""
-        try:
-            response = await handler(request)
-        except web.HTTPException as error:
-            error.text = public_text(error.text)
-            raise
-        if not isinstance(response, web.Response) or response.body is None:
-            return response
-        if response.content_type not in {'application/json', 'text/plain', 'text/html'}:
-            return response
-        if response.headers.get('Content-Encoding'):
-            return response
-        charset = response.charset or 'utf-8'
-        try:
-            original = response.body.decode(charset)
-        except (AttributeError, LookupError, UnicodeDecodeError):
-            return response
-        sanitized = public_text(original)
-        if sanitized != original:
-            response.body = sanitized.encode(charset)
-        return response
-
     def request_metrics(self) -> dict:
         now = time.monotonic()
         elapsed = max(now - self._request_last_time, 0.1)
@@ -132,7 +105,7 @@ class HttpServer:
         }
 
     def add_shutdown_callback(self, callback: Callable[[], object]) -> None:
-        """注册装配层提供的关闭回调，避免传输层依赖上层组件。"""
+        """注册关闭回调。异步回调在本循环执行，同步回调在线程中执行。"""
         if callback not in self._shutdown_callbacks:
             self._shutdown_callbacks.append(callback)
 
@@ -140,9 +113,12 @@ class HttpServer:
         callbacks, self._shutdown_callbacks = self._shutdown_callbacks, []
         for callback in reversed(callbacks):
             try:
-                result = callback()
-                if inspect.isawaitable(result):
-                    await result
+                await invoke_callback(callback)
+            except asyncio.CancelledError:
+                task = asyncio.current_task()
+                if task is None or task.cancelling():
+                    raise
+                log.warning('HTTP 扩展关闭回调已取消，继续关闭其他组件')
             except Exception as error:
                 log.warning('HTTP 扩展关闭失败: %s', error)
 
@@ -180,22 +156,21 @@ class HttpServer:
         log.info(f'Web 管理面板: http://{host}:{port}/web/')
 
     async def stop(self, timeout: float = 5):
-        """停止服务器: 先主动断开所有长连接 (OneBot 反向 WS / 面板 WS/SSE) 再清理, 避免卡住"""
-        adapter = getattr(self._app_instance, 'adapter', None)
-        if adapter:
-            for ws in list(getattr(adapter, 'websockets', {}).values()):
-                with contextlib.suppress(Exception):
-                    await ws.close(code=1001, message='服务关闭'.encode())
-        await self._run_shutdown_callbacks()
+        """停止接收新连接，并发关闭 OneBot 和面板长连接，再回收 aiohttp 服务。"""
         if self._site:
             with contextlib.suppress(Exception):
                 await self._site.stop()
+        adapter = getattr(self._app_instance, 'adapter', None)
+        sockets = tuple(getattr(adapter, 'websockets', {}).values())
+        await asyncio.gather(close_websockets(sockets, timeout=1.0), self._run_shutdown_callbacks())
         if self._runner:
             try:
                 async with asyncio.timeout(timeout):
                     await self._runner.cleanup()
-            except (TimeoutError, Exception):
+            except TimeoutError:
                 log.warning('HTTP 关闭超时, 强制结束')
+            except Exception as error:
+                log.warning('HTTP 关闭失败: %s', error)
         self._site = None
         self._runner = None
 
@@ -210,18 +185,24 @@ class HttpServer:
         if not connection_manager or not connection_manager.server_connection_enabled(ConnType.HTTP_SERVER, port, path):
             return web.Response(status=503, text='OneBot HTTP 网络接入未启用')
 
+        endpoints = adapter.reverse_http_secrets
         if not adapter.expected_http_secret(port, path) and not _is_loopback_peer(request.remote):
             return web.Response(status=401, text='非本机 OneBot HTTP 接入必须配置签名密钥')
 
         if request.content_length and request.content_length > _MAX_ONEBOT_EVENT_SIZE:
             return web.Response(status=413, text='OneBot 事件过大')
-        body = await request.read()
-        if len(body) > _MAX_ONEBOT_EVENT_SIZE:
-            return web.Response(status=413, text='OneBot 事件过大')
+        # 分块上传和压缩请求不能仅依赖 Content-Length。
+        body = bytearray()
+        async for chunk in request.content.iter_chunked(256 * 1024):
+            if len(body) + len(chunk) > _MAX_ONEBOT_EVENT_SIZE:
+                return web.Response(status=413, text='OneBot 事件过大')
+            body.extend(chunk)
         if not body:
             return web.Response(status=400)
+        if endpoints is not adapter.reverse_http_secrets or not connection_manager.server_connection_enabled(ConnType.HTTP_SERVER, port, path):
+            return web.Response(status=503)
 
-        payload, status = adapter.decode_http_event(body, dict(request.headers), port=port, path=path)
+        payload, status = await adapter.decode_http_event_async(body, request.headers, port=port, path=path)
         if payload is None:
             return web.Response(status=status)
         if not await self._app_instance.ingest_event(payload, source=Channel.ONEBOT):
@@ -243,40 +224,37 @@ class HttpServer:
         if not connection_manager or not connection_manager.server_connection_enabled(ConnType.WS_REVERSE, port, path):
             return web.Response(status=503, text='OneBot WebSocket 网络接入未启用')
 
+        endpoints = adapter.reverse_ws_tokens
         if not adapter.expected_ws_token(port, path) and not _is_loopback_peer(request.remote):
             return web.Response(status=401, text='非本机 OneBot WebSocket 接入必须配置访问令牌')
 
-        headers = dict(request.headers)
-        valid, self_id, error = adapter.validate_websocket_headers(headers, port=port, path=path)
+        valid, self_id, error = adapter.validate_websocket_headers(request.headers, port=port, path=path)
         if not valid:
             return web.Response(status=401, text=error or 'Unauthorized')
 
-        ws = web.WebSocketResponse()
+        ws = web.WebSocketResponse(max_msg_size=_MAX_ONEBOT_EVENT_SIZE)
         await ws.prepare(request)
+        if endpoints is not adapter.reverse_ws_tokens or not connection_manager.server_connection_enabled(ConnType.WS_REVERSE, port, path):
+            await close_websockets((ws,))
+            return ws
 
         adapter.register_bot(self_id, ws)
         embedded_id = str(request.query.get('embedded_id') or '').strip()
         embedded = getattr(self._app_instance, 'embedded_qq', None)
-        if embedded and embedded_id:
-            await embedded.on_onebot_connected(embedded_id, self_id)
-        log.info(f'OneBot 连接: {request.remote} | 机器人 {self_id}')
-
         try:
-            async for msg in ws:
-                if msg.type == web.WSMsgType.TEXT:
-                    try:
-                        data = json.loads(msg.data)
-                    except (json.JSONDecodeError, TypeError):
-                        continue
-                    if not isinstance(data, dict):
-                        continue
-                    echo = data.get('echo')
-                    if echo is not None and adapter.resolve_api_response(echo, data):
-                        continue
-                    if not await self._app_instance.ingest_event(data, self_id, source=Channel.ONEBOT):
-                        log.warning('拒绝无效或无法入队的 OneBot WebSocket 事件: 机器人 %s', self_id)
-                elif msg.type == web.WSMsgType.ERROR:
+            if embedded and embedded_id:
+                await embedded.on_onebot_connected(embedded_id, self_id)
+            log.info(f'OneBot 连接: {request.remote} | 机器人 {self_id}')
+            async for data in iter_ws_events(ws, adapter):
+                if adapter.get_bot_ws(self_id) is not ws:
                     break
+                reported = data.get('self_id') or data.get('selfId') or data.get('selfUin')
+                if reported and str(reported) != self_id:
+                    log.warning('反向 WS 账号与握手不符，已忽略事件: %s', self_id)
+                    continue
+                data['self_id'] = self_id
+                if not await self._app_instance.ingest_event(data, self_id, source=Channel.ONEBOT):
+                    log.warning('拒绝无效或无法入队的 OneBot WebSocket 事件: 机器人 %s', self_id)
         finally:
             removed = adapter.unregister_bot(self_id, ws)
             if removed and embedded and embedded_id:

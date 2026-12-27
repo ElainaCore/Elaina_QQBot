@@ -124,6 +124,7 @@ def _protobuf_fields(data: bytes) -> list[tuple[int, int, int | bytes]]:
         number, wire_type = tag >> 3, tag & 7
         if number <= 0:
             raise ValueError('PB 字段编号无效')
+        value: int | bytes
         if wire_type == 0:
             value, offset = _decode_varint(data, offset)
         elif wire_type == 1:
@@ -467,7 +468,7 @@ def build_mini_app_packet(params: dict[str, Any] | None) -> PacketRequest:
     if any(not str(params.get(key) or '').strip() for key in required):
         raise ValueError('小程序 Ark 参数不完整')
     ext_info = _bytes_field(2, b'')
-    template = _string_field(1, '') + _string_field(2, '')
+    template_bytes = _string_field(1, '') + _string_field(2, '')
     body = b''.join((
         _bytes_field(1, ext_info),
         _string_field(2, params['appId']),
@@ -487,7 +488,7 @@ def build_mini_app_packet(params: dict[str, Any] | None) -> PacketRequest:
         _varint_field(16, int(params.get('withShareTicket') or 0)),
         _string_field(17, params.get('webUrl') or ''),
         _bytes_field(18, b''),
-        _bytes_field(19, template),
+        _bytes_field(19, template_bytes),
         _string_field(20, ''),
     ))
     request = _string_field(2, params.get('sdkId') or 'V1_PC_MINISDK_99.99.99_1_APP_A') + _bytes_field(4, body)

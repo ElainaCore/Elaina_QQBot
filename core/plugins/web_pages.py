@@ -18,7 +18,7 @@ _resource_stage: contextvars.ContextVar[dict[str, dict] | None] = contextvars.Co
 @contextmanager
 def resource_registration_scope():
     """把加载期 Web 注册写入独立快照，提交前不影响在线路由。"""
-    stage = {'pages': {}, 'routes': {}}
+    stage: dict[str, dict] = {'pages': {}, 'routes': {}}
     token = _resource_stage.set(stage)
     try:
         yield stage

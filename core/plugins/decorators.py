@@ -88,6 +88,11 @@ def handler(
 ):
     """注册异步事件处理器。"""
 
+    kinds = (event_types,) if isinstance(event_types, str) else event_types
+    kinds = frozenset(kinds or ())
+    if any(not isinstance(kind, str) or not kind for kind in kinds):
+        raise ValueError('event_types 只能包含非空的事件类型字符串')
+
     def decorator(func):
         _async_only(func, 'handler')
         _current_registrations().handlers.append(
@@ -101,7 +106,7 @@ def handler(
                 'owner_only': owner_only,
                 'group_only': group_only,
                 'private_only': private_only,
-                'event_types': frozenset(event_types) if event_types else None,
+                'event_types': kinds or None,
                 'cooldown': cooldown,
                 'block': block,
                 'fallback': fallback,

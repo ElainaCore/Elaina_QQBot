@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
 from collections import deque
 from collections.abc import Awaitable, Callable
@@ -25,13 +26,16 @@ class EventDispatcher:
         shutdown_timeout: float = 10.0,
     ) -> None:
         self._processor = processor
-        self._concurrency = asyncio.Semaphore(max(1, max_concurrency))
+        self._concurrency = max(1, max_concurrency)
         self._max_pending = max(1, max_pending)
         self._shutdown_timeout = max(0.1, float(shutdown_timeout))
-        self._queues: dict[str, deque[Any]] = {}
+        self._queues: dict[str, deque[tuple[Any, contextvars.Context]]] = {}
+        self._ready: deque[str] = deque()
         self._workers: dict[str, asyncio.Task[None]] = {}
+        self._idle = asyncio.Event()
         self._pending = 0
         self._accepting = True
+        self._aborting = False
 
     @property
     def pending_count(self) -> int:
@@ -42,69 +46,77 @@ class EventDispatcher:
         if not self._accepting or self._pending >= self._max_pending:
             return False
 
-        queue = self._queues.setdefault(ordering_key, deque())
-        queue.append(event)
         self._pending += 1
-        if ordering_key not in self._workers:
-            self._workers[ordering_key] = asyncio.create_task(
-                self._drain(ordering_key),
-                name=f'事件分发:{ordering_key[-48:]}',
-            )
-
+        # 上下文属于本次提交。同一会话后续消息可能来自不同连接或请求。
+        item = (event, contextvars.copy_context())
+        queue = self._queues.get(ordering_key)
+        if queue is not None:
+            queue.append(item)
+            return True
+        self._queues[ordering_key] = deque([item])
+        self._ready.append(ordering_key)
+        self._idle.clear()
+        self._start_next()
         return True
 
-    async def _drain(self, ordering_key: str) -> None:
-        queue = self._queues[ordering_key]
+    def _start_next(self) -> None:
+        """未取得并发名额的会话仅排队，避免为每个会话创建等待任务。"""
+        if not self._ready or len(self._workers) >= self._concurrency:
+            return
+        key = self._ready.popleft()
+        event, context = self._queues[key].popleft()
+        worker = asyncio.create_task(self._process_one(event), name=f'事件分发:{key[-48:]}', context=context)
+        self._workers[key] = worker
+
+        def finished(task: asyncio.Task[None]) -> None:
+            self._workers.pop(key, None)
+            if self._aborting:
+                return
+            if self._queues[key]:
+                # 即使处理器没有实际挂起，也给网络、定时器和其他会话运行机会。
+                self._ready.append(key)
+            else:
+                del self._queues[key]
+            self._start_next()
+            if not self._workers:
+                self._idle.set()
+
+        worker.add_done_callback(finished)
+
+    async def _process_one(self, event: Any) -> None:
         try:
-            while queue:
-                event = queue[0]
-                try:
-                    async with self._concurrency:
-                        await self._processor(event)
-                except asyncio.CancelledError:
-                    raise
-                except Exception as error:
-                    log.error('事件处理失败: %s', error, exc_info=error)
-                finally:
-                    queue.popleft()
-                    self._pending -= 1
+            await self._processor(event)
+        except asyncio.CancelledError:
+            worker = asyncio.current_task()
+            if worker is None or worker.cancelling():
+                raise
+            log.warning('当前事件的处理任务被取消，继续分发同一会话的后续事件')
+        except Exception as error:
+            log.error('事件处理失败: %s', error, exc_info=error)
         finally:
-            if queue:
-                self._pending = max(0, self._pending - len(queue))
-                queue.clear()
-            self._workers.pop(ordering_key, None)
-            if not queue:
-                self._queues.pop(ordering_key, None)
+            # 处理完即释放容量，避免完成回调执行前错误拒绝上游重试。
+            self._pending -= 1
 
     async def shutdown(self) -> None:
         """停止接收新事件，并等待已经接收的事件处理完毕。"""
         self._accepting = False
-        tasks = tuple(self._workers.values())
-        if not tasks:
+        if not self._workers:
             return
 
-        async def _drain() -> None:
-            try:
-                await asyncio.gather(*tasks, return_exceptions=True)
-            except asyncio.CancelledError:
-                for task in tasks:
-                    task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
-                self._reject_pending()
-                raise
-
-        # 设上限：某个插件 handler 卡死时不能让整个框架的关闭流程永久挂起。
         try:
-            await asyncio.wait_for(_drain(), timeout=self._shutdown_timeout)
+            async with asyncio.timeout(self._shutdown_timeout):
+                await self._idle.wait()
         except TimeoutError:
-            log.warning('事件管线关闭超时，强制取消 %d 个会话任务', len(tasks))
+            log.warning('事件管线关闭超时，取消 %d 个会话任务，剩余 %d 条事件', len(self._workers), self._pending)
+        finally:
+            self._aborting = True
+            tasks = tuple(self._workers.values())
             for task in tasks:
                 task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            self._reject_pending()
-
-    def _reject_pending(self) -> None:
-        """拒绝强制关闭时尚未处理的事件，并释放全部队列引用。"""
-        self._queues.clear()
-        self._workers.clear()
-        self._pending = 0
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            self._ready.clear()
+            self._queues.clear()
+            self._workers.clear()
+            self._pending = 0
+            self._idle.set()

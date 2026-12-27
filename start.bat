@@ -9,6 +9,8 @@
 @set "PYTHONIOENCODING=utf-8"
 @powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -OutputFormat Text -EncodedCommand JABsAD0ARwBlAHQALQBDAG8AbgB0AGUAbgB0ACAALQBMAGkAdABlAHIAYQBsAFAAYQB0AGgAIAAkAGUAbgB2ADoARQBMAEEASQBOAEEAQgBPAFQAXwBXAEkATgBEAE8AVwBTAF8ATABBAFUATgBDAEgARQBSACAALQBFAG4AYwBvAGQAaQBuAGcAIABVAFQARgA4ADsAJABtAD0AWwBhAHIAcgBhAHkAXQA6ADoASQBuAGQAZQB4AE8AZgAoACQAbAAsACcAIwAgAIVRTF0gAFAAbwB3AGUAcgBTAGgAZQBsAGwAIADjTgF4JwApADsAaQBmACgAJABtAC0AbAB0ADAAKQB7AHQAaAByAG8AdwAgACcAKmd+YjBShVFMXYR2IABQAG8AdwBlAHIAUwBoAGUAbABsACAA404BeAIwJwB9ADsAJABwAD0AJABsAFsAKAAkAG0AKwAxACkALgAuACgAJABsAC4AQwBvAHUAbgB0AC0AMQApAF0ALQBqAG8AaQBuAFsARQBuAHYAaQByAG8AbgBtAGUAbgB0AF0AOgA6AE4AZQB3AEwAaQBuAGUAOwAmACgAWwBzAGMAcgBpAHAAdABiAGwAbwBjAGsAXQA6ADoAQwByAGUAYQB0AGUAKAAkAHAAKQApAA==
 @set "ELAINABOT_EXIT_CODE=%ERRORLEVEL%"
+@if not "%~1"=="" exit /b %ELAINABOT_EXIT_CODE%
+@if "%ELAINAQQ_NO_PAUSE%"=="1" exit /b %ELAINABOT_EXIT_CODE%
 @if not "%ELAINABOT_EXIT_CODE%"=="0" (
     @echo(
     @echo [ElainaQQ] Startup failed with exit code %ELAINABOT_EXIT_CODE%.
@@ -25,7 +27,7 @@
 $Utf8Encoding = New-Object Text.UTF8Encoding($false)
 $WindowsVersion = [Environment]::OSVersion.Version
 $UseLegacyWindowsPath = $WindowsVersion.Major -lt 10
-$UseSystemBrowserPanel = $UseLegacyWindowsPath
+$UseSystemBrowserPanel = $UseLegacyWindowsPath -or $env:ELAINAQQ_SYSTEM_BROWSER -eq '1'
 
 function Test-RichConsoleOutputAvailable {
     if ($UseLegacyWindowsPath -or
@@ -153,7 +155,7 @@ $PythonInstallMirror = if (-not [string]::IsNullOrWhiteSpace($env:ELAINAQQ_PYTHO
 } else {
     $DefaultPythonInstallMirror
 }
-$PipMirror = 'https://pypi.tuna.tsinghua.edu.cn/simple'
+$PipMirror = if ($env:ELAINAQQ_PIP_MIRROR) { $env:ELAINAQQ_PIP_MIRROR } else { 'https://pypi.tuna.tsinghua.edu.cn/simple' }
 $OfficialPipSource = 'https://pypi.org/simple'
 $FrameworkArchiveUrl = 'https://github.com/ElainaCore/Elaina_QQBot/archive/refs/heads/main.zip'
 $FrameworkManualDownloadUrl = 'https://codeload.github.com/ElainaCore/Elaina_QQBot/zip/refs/heads/main'
@@ -287,7 +289,7 @@ function Invoke-PipInstall {
 
     $richDisplayArguments = @('--progress-bar', 'on')
     $compatibleDisplayArguments = @('--progress-bar', 'off', '--no-color')
-    Write-Step '正在优先使用清华 PyPI 镜像安装依赖...'
+    Write-Step '正在使用配置的 PyPI 源安装依赖...'
     Write-Step 'pip 正在解析、下载并安装依赖，请稍候；过程中会持续显示包名。'
 
     if ($UseRichConsoleOutput) {
@@ -1082,12 +1084,12 @@ function Ensure-Dependencies {
     Write-Step "[5/6] 正在根据 $($requirements.Count) 个依赖文件安装框架依赖..."
     Write-DependencyProgress -Percent 5 -Activity '正在准备 pip'
     Write-Step '[5/6] 正在准备 pip 安装工具...'
-    & $VenvPython -m ensurepip --upgrade 2>$null
-    if ($LASTEXITCODE -ne 0) {
-        throw "pip 安装工具准备失败，退出代码 ${LASTEXITCODE}。"
+    if (-not (Test-Path -LiteralPath (Join-Path $VenvDir 'Lib\site-packages\pip\__main__.py'))) {
+        & $VenvPython -m ensurepip --upgrade
+        if ($LASTEXITCODE -ne 0) {
+            throw "pip 安装工具准备失败，退出代码 ${LASTEXITCODE}。"
+        }
     }
-    Write-DependencyProgress -Percent 15 -Activity '正在更新基础安装工具'
-    Invoke-PipInstall -Arguments @('--upgrade', 'pip', 'setuptools', 'wheel')
     Write-DependencyProgress -Percent 30 -Activity '基础安装工具已就绪'
 
     $arguments = @()
@@ -1490,12 +1492,17 @@ try {
     Ensure-VirtualEnvironment
     Ensure-Framework
     Ensure-Dependencies
-    Ensure-WebPanelDependency
-
     if ($SetupOnly) {
         Write-Step '[6/6] 已选择仅配置环境模式，跳过框架启动。'
         Write-Step '运行环境配置成功。'
         exit 0
+    }
+
+    try {
+        Ensure-WebPanelDependency
+    } catch {
+        $UseSystemBrowserPanel = $true
+        Write-Step "桌面窗口组件不可用，将使用系统浏览器。$($_.Exception.Message)"
     }
 
     $panelPort = Get-ConfiguredWebPort

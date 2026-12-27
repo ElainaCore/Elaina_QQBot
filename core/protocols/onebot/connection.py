@@ -2,16 +2,17 @@
 
 import asyncio
 import contextlib
-import json
 import logging
 import uuid
+from collections.abc import AsyncIterator, Iterable
 from enum import StrEnum
+from typing import Any
 
 import aiohttp
 from aiohttp import web
 
 from core.foundation.config import cfg
-from core.protocols.onebot.contract import Channel
+from core.protocols.onebot.contract import FIELD_ALIASES, Channel, first_field
 
 logger = logging.getLogger('ElainaQQ.onebot.connection')
 
@@ -26,6 +27,39 @@ class ConnType(StrEnum):
 
 
 CONN_TYPES = tuple(ConnType)
+
+
+async def iter_ws_events(ws, adapter) -> AsyncIterator[dict]:
+    """按收帧顺序处理回包和上报，积压的小帧也要给其他会话调度机会。"""
+    count = 0
+    async for msg in ws:
+        if msg.type == aiohttp.WSMsgType.TEXT:
+            data = await adapter.decode_ws_event_async(msg.data, ws)
+            if data is not None:
+                yield data
+        elif msg.type in (aiohttp.WSMsgType.ERROR, aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.CLOSING):
+            break
+        # aiohttp 读取缓冲中的帧、事件入队都可能直接返回，没有实际挂起。
+        count += 1
+        if count == 64:
+            count = 0
+            await asyncio.sleep(0)
+
+
+async def close_websockets(sockets: Iterable[Any], *, timeout: float = 2.0) -> None:
+    """并发关闭连接，单条连接等待对端握手的时间有上限。"""
+    async def close_one(ws):
+        try:
+            async with asyncio.timeout(timeout):
+                await ws.close(code=1001, message='服务关闭'.encode())
+        except TimeoutError:
+            logger.warning('OneBot WebSocket 关闭超时')
+        except Exception as exc:
+            logger.debug('OneBot WebSocket 关闭异常: %s', exc)
+
+    async with asyncio.TaskGroup() as group:
+        for ws in tuple(sockets):
+            group.create_task(close_one(ws))
 
 
 def default_connections():
@@ -56,12 +90,11 @@ class ConnectionManager:
     def __init__(self, app):
         self._app = app
         self._adapter = app.adapter
-        self._loop = None
         self._tasks = {}  # 连接名称映射到正向连接任务
         self._status = {}  # 连接名称映射到运行状态
-        self._forward_ids = set()  # 正向连接占用的账号标识，包含临时标识
+        self._forward_sockets: dict[str, object] = {}  # 连接名称映射到实际的正向 WebSocket
         self._configs = []
-        self._stopping = False
+        self._stopping = asyncio.Event()
         self._reloading = False
         self._sites = {}  # 监听地址映射到运行器和站点
         self._client_session: aiohttp.ClientSession | None = None
@@ -85,47 +118,61 @@ class ConnectionManager:
     # ── 启动 / 停止 ──
     async def start(self):
         async with self._lifecycle_lock:
-            self._loop = asyncio.get_running_loop()
-            self._stopping = False
+            self._stopping.clear()
             self.load_configs()
             self._apply_server_auth()
             self._register_http_clients()
             await self._start_listeners()
             await self._start_forward_clients()
 
+    def begin_shutdown(self) -> None:
+        """停止接受新连接和断线重连，原有连接仍可完成已接收事件的回复。"""
+        self._stopping.set()
+
     async def stop(self):
+        self.begin_shutdown()
         async with self._lifecycle_lock:
-            self._stopping = True
-            await self._close_reverse_ws()
             await self._cancel_forward_clients()
+            await self._close_reverse_ws()
             await self._stop_listeners()
+            self._clear_http_bot_state()
+            self._adapter.clear_http_clients()
             if self._client_session is not None and not self._client_session.closed:
                 await self._client_session.close()
             self._client_session = None
 
+    def _reverse_websockets(self) -> dict:
+        """同一账号换线后，按实际连接对象区分正向与反向连接。"""
+        forward = {id(ws) for ws in self._forward_sockets.values()}
+        return {sid: ws for sid, ws in self._adapter.websockets.items() if id(ws) not in forward}
+
     async def _close_reverse_ws(self):
         """主动关闭已接入的反向 WS, 避免监听端口清理时等待空闲超时"""
-        for sid in [k for k in list(self._adapter.websockets) if not str(k).startswith('forward:') and k not in self._forward_ids]:
-            ws = self._adapter.websockets.get(sid)
-            if ws is not None:
-                with contextlib.suppress(Exception):
-                    await ws.close(code=1001, message='服务关闭'.encode())
-                # 热重载必须立即清除账号状态，不能依赖连接处理协程稍后执行 finally。
+        reverse = self._reverse_websockets()
+        try:
+            await close_websockets(reverse.values())
+        finally:
+            # 热重载必须立即清除账号状态，不能依赖连接处理协程稍后执行 finally。
+            for sid, ws in reverse.items():
                 self._adapter.unregister_bot(sid, ws)
 
     async def reload(self):
         """配置变更后重新应用 (重启正向客户端 / 自定义监听 + 刷新鉴权/HTTP 客户端)"""
         async with self._lifecycle_lock:
+            if self._stopping.is_set():
+                return
             self._reloading = True
             try:
                 await self._cancel_forward_clients()
                 await self._close_reverse_ws()
-                self._clear_http_bot_state()
                 await self._stop_listeners()
+                self._clear_http_bot_state()
+                if self._stopping.is_set():
+                    return
+                self._status.clear()
                 self.load_configs()
                 self._apply_server_auth()
                 self._register_http_clients()
-                self._stopping = False
                 await self._start_listeners()
                 await self._start_forward_clients()
             finally:
@@ -144,7 +191,7 @@ class ConnectionManager:
 
     def server_connection_enabled(self, connection_type: ConnType, port: int | None, path: str) -> bool:
         """判断外部 OneBot 服务端入口是否已在网络接入中启用。"""
-        if self._stopping or self._reloading or port is None:
+        if self._stopping.is_set() or self._reloading or port is None:
             return False
         requested_path = self._normalize_path(path)
         _main_host, main_port = self._main_addr()
@@ -160,7 +207,8 @@ class ConnectionManager:
     # ── 反向服务器鉴权 (按连接区分: 每条反向 WS/HTTP 上报各自的 token/secret) ──
     def _apply_server_auth(self):
         main_host, main_port = self._main_addr()
-        ws_tokens, http_secrets = {}, {}
+        ws_tokens: dict[tuple[int, str], str] = {}
+        http_secrets: dict[tuple[int, str], str] = {}
         for c in self._configs:
             if not c.get('enable'):
                 continue
@@ -200,7 +248,7 @@ class ConnectionManager:
             return
         main_host, main_port = self._main_addr()
         # 按监听地址分组，同一端口可以挂载多条路径。
-        groups = {}
+        groups: dict[tuple[str, int], list[dict]] = {}
         for c in self._configs:
             if not c.get('enable') or c['type'] not in (ConnType.WS_REVERSE, ConnType.HTTP_SERVER):
                 continue
@@ -213,6 +261,8 @@ class ConnectionManager:
             groups.setdefault((host, port), []).append(c)
 
         for (host, port), conns in groups.items():
+            if self._stopping.is_set():
+                return
             try:
                 app = web.Application()
                 seen = set()
@@ -228,10 +278,15 @@ class ConnectionManager:
                         if key not in seen:
                             app.router.add_post(path, http_server._handle_onebot_http)
                             seen.add(key)
-                runner = web.AppRunner(app)
-                await runner.setup()
-                site = web.TCPSite(runner, host, port)
-                await site.start()
+                runner = web.AppRunner(app, shutdown_timeout=3)
+                try:
+                    await runner.setup()
+                    site = web.TCPSite(runner, host, port)
+                    await site.start()
+                except BaseException:
+                    with contextlib.suppress(Exception):
+                        await runner.cleanup()
+                    raise
                 self._sites[(host, port)] = (runner, site)
                 for c in conns:
                     self._set_status(c['name'], connected=False, error='', self_id=None)
@@ -242,28 +297,38 @@ class ConnectionManager:
                     self._set_status(c['name'], connected=False, error=f'监听失败: {e}', self_id=None)
 
     async def _stop_listeners(self):
-        for runner, site in list(self._sites.values()):
+        async def stop_one(runner, site):
             with contextlib.suppress(Exception):
                 await site.stop()
             with contextlib.suppress(Exception):
                 await runner.cleanup()
+
+        async with asyncio.TaskGroup() as group:
+            for runner, site in self._sites.values():
+                group.create_task(stop_one(runner, site))
         self._sites.clear()
 
     # ── 正向 WS 客户端 ──
     async def _start_forward_clients(self):
+        if self._stopping.is_set():
+            return
         for c in self._configs:
             if c.get('enable') and c['type'] == ConnType.WS_FORWARD and c.get('url'):
                 name = c['name']
+                if name in self._tasks:
+                    logger.warning('跳过重复的正向 WS 连接名称: %s', name)
+                    continue
                 self._tasks[name] = asyncio.create_task(self._forward_loop(c))
 
     async def _cancel_forward_clients(self):
         tasks = list(self._tasks.values())
         for t in tasks:
             t.cancel()
-        for t in tasks:
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await t
-        self._tasks.clear()
+        try:
+            # 收集子任务的取消结果，调用者自身的取消仍向外传播。
+            await asyncio.gather(*tasks, return_exceptions=True)
+        finally:
+            self._tasks.clear()
 
     async def _forward_loop(self, conn: dict):
         name = conn['name']
@@ -275,7 +340,7 @@ class ConnectionManager:
             headers['Authorization'] = 'Bearer ' + token
         temp_id = f'forward:{name}'
 
-        while not self._stopping:
+        while not self._stopping.is_set():
             conn['_self_id'] = None
             probe_task = None
             active_ws = None
@@ -283,11 +348,10 @@ class ConnectionManager:
                 self._set_status(name, connected=False, error='连接中…')
                 session = await self._get_client_session()
                 async with session.ws_connect(url, headers=headers, heartbeat=30) as ws:
+                    if self._stopping.is_set():
+                        return
                     active_ws = ws
-                    self._adapter.register_bot(temp_id, ws)
-                    conn['_self_id'] = temp_id
-                    self._forward_ids.add(temp_id)
-                    self._set_status(name, connected=True, error='', self_id=temp_id)
+                    self._rekey_forward(conn, temp_id, ws)
                     logger.info(f'正向 WS 已连接: {name} -> {url}')
                     # 主动探测真实账号，即使事件从其他通道上报也能正确归属。
                     probe_task = asyncio.create_task(self._probe_self_id(conn, ws))
@@ -298,15 +362,18 @@ class ConnectionManager:
             except Exception as e:
                 logger.warning(f'正向 WS 连接异常 [{name}]: {e}')
                 self._set_status(name, connected=False, error=str(e))
+            else:
+                self._set_status(name, connected=False, error='连接已断开')
             finally:
+                # 先释放路由，避免等待探测任务时被重载取消而遗留旧连接。
+                self._cleanup_forward(conn, active_ws)
                 if probe_task:
                     probe_task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await probe_task
-                self._cleanup_forward(conn, active_ws)
-            if self._stopping:
-                break
-            await asyncio.sleep(interval)
+                    await asyncio.gather(probe_task, return_exceptions=True)
+            # 停机信号立即结束重连等待，配置重载则直接取消任务。
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout(interval):
+                    await self._stopping.wait()
 
     async def _get_client_session(self) -> aiohttp.ClientSession:
         """复用正向 WebSocket 客户端会话，降低断线重连时的建连开销。"""
@@ -322,63 +389,62 @@ class ConnectionManager:
         """连接后查询登录信息，并将临时标识替换为真实账号。"""
         adapter = self._adapter
         echo = f'probe:{conn["name"]}:{uuid.uuid4().hex[:8]}'
-        fut = self._loop.create_future()
-        adapter.register_api_response(echo, fut, ws)
         try:
-            send = getattr(ws, 'send_str', None) or ws.send_text
-            await send(json.dumps({'action': 'get_login_info', 'params': {}, 'echo': echo}))
-            async with asyncio.timeout(10):
-                resp = await fut
-            uid = str(((resp or {}).get('data') or {}).get('user_id') or '')
-            if uid and conn.get('_self_id') != uid:
-                self._rekey_forward(conn, uid, ws)
-                self._set_status(conn['name'], connected=True, error='', self_id=uid)
-        except (TimeoutError, aiohttp.ClientError, TypeError, ValueError):
-            pass
-        finally:
-            adapter.discard_api_response(echo)
+            resp = await adapter.call_ws_action(ws, 'get_login_info', {}, timeout=10, echo=echo)
+        except (OSError, aiohttp.ClientError, RuntimeError, TypeError, ValueError) as exc:
+            logger.debug('未取得正向 WS 登录信息 [%s]: %s', conn['name'], exc)
+            return
+        data = resp.get('data')
+        if not isinstance(data, dict) or resp.get('status') == 'failed' or resp.get('retcode', 0) not in (0, '0'):
+            return
+        user_id = data.get('user_id')
+        if isinstance(user_id, bool) or not isinstance(user_id, (str, int)):
+            return
+        uid = str(user_id).strip()
+        current = str(conn.get('_self_id') or '')
+        if uid and uid != '0' and not uid.startswith('forward:') and current.startswith('forward:') and adapter.get_bot_ws(current) is ws:
+            self._rekey_forward(conn, uid, ws)
 
     async def _consume(self, ws, conn):
         adapter = self._adapter
-        async for msg in ws:
-            if msg.type == aiohttp.WSMsgType.TEXT:
-                try:
-                    data = json.loads(msg.data)
-                except (json.JSONDecodeError, TypeError):
-                    continue
-                if not isinstance(data, dict):
-                    continue
-                echo = data.get('echo')
-                if echo and adapter.resolve_api_response(echo, data):
-                    continue
-                sid = str(data.get('self_id') or '')
-                if not sid and str(conn.get('_self_id') or '').startswith('forward:'):
-                    sid = ''
-                elif not sid:
-                    sid = str(conn.get('_self_id') or '')
-                if sid and conn.get('_self_id') != sid:
-                    self._rekey_forward(conn, sid, ws)
-                    self._set_status(conn['name'], connected=True, error='', self_id=sid)
-                if not await self._app.ingest_event(data, sid, source=Channel.ONEBOT):
-                    logger.warning('拒绝无效或无法入队的 OneBot 正向 WebSocket 事件: %s', conn['name'])
-                    continue
-            elif msg.type in (aiohttp.WSMsgType.ERROR, aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.CLOSING):
-                break
+        async for data in iter_ws_events(ws, adapter):
+            current = str(conn.get('_self_id') or '')
+            if current and adapter.get_bot_ws(current) is not ws:
+                continue
+            supplied = first_field(data, 'self_id', *FIELD_ALIASES['self_id'])
+            if supplied is not None and (isinstance(supplied, bool) or not isinstance(supplied, (str, int))):
+                continue
+            sid = str(supplied or '').strip()
+            if not sid or sid == '0':
+                sid = current
+            if not sid or sid.startswith('forward:'):
+                continue
+            if current and not current.startswith('forward:') and sid != current:
+                logger.warning('正向 WS 账号与已有连接不符，已忽略事件: %s', conn['name'])
+                continue
+            if sid != current:
+                self._rekey_forward(conn, sid, ws)
+            data['self_id'] = sid
+            if not await self._app.ingest_event(data, sid, source=Channel.ONEBOT):
+                logger.warning('拒绝无效或无法入队的 OneBot 正向 WebSocket 事件: %s', conn['name'])
 
     def _rekey_forward(self, conn, real_id, ws):
         old = conn.get('_self_id')
         if old and old != real_id:
             self._adapter.unregister_bot(old, ws, cancel_responses=False)
-            self._forward_ids.discard(old)
         self._adapter.register_bot(real_id, ws)
-        self._forward_ids.add(real_id)
+        self._forward_sockets[conn['name']] = ws
         conn['_self_id'] = real_id
+        self._set_status(conn['name'], connected=True, self_id=real_id)
 
     def _cleanup_forward(self, conn, ws=None):
+        name = conn['name']
+        if self._forward_sockets.get(name) is not ws:
+            return
+        self._forward_sockets.pop(name, None)
         sid = conn.get('_self_id')
         if sid:
             self._adapter.unregister_bot(sid, ws)
-            self._forward_ids.discard(sid)
         conn['_self_id'] = None
 
     # ── 状态 ──
@@ -388,25 +454,26 @@ class ConnectionManager:
     def status(self):
         """返回各连接的运行状态"""
         result = []
+        reverse_id = next(iter(self._reverse_websockets()), None)
         for c in self._configs:
             name = c['name']
             ctype = c['type']
             entry = {'name': name, 'type': ctype, 'enable': c.get('enable', False), 'connected': False, 'self_id': None, 'error': ''}
+            enabled = c.get('enable', False) and not self._stopping.is_set()
             if ctype == ConnType.WS_FORWARD:
                 st = self._status.get(name, {})
-                entry['connected'] = c.get('enable', False) and st.get('connected', False)
-                entry['self_id'] = st.get('self_id')
+                ws = self._forward_sockets.get(name)
+                entry['connected'] = enabled and st.get('connected', False) and ws is not None and self._adapter.websockets.get(st.get('self_id')) is ws
+                entry['self_id'] = st.get('self_id') if entry['connected'] else None
                 entry['error'] = st.get('error', '')
             elif ctype == ConnType.WS_REVERSE:
-                # 排除正向连接占用的账号标识，只统计真正接入的反向连接。
-                reverse_ids = [k for k in self._adapter.websockets if not str(k).startswith('forward:') and k not in self._forward_ids]
-                entry['connected'] = c.get('enable', False) and bool(reverse_ids)
-                entry['self_id'] = reverse_ids[0] if reverse_ids else None
+                entry['connected'] = enabled and reverse_id is not None
+                entry['self_id'] = reverse_id if entry['connected'] else None
                 entry['error'] = self._status.get(name, {}).get('error', '')
             elif ctype == ConnType.HTTP_CLIENT:
-                entry['connected'] = c.get('enable', False) and (c['name'] in self._adapter.http_clients)
+                entry['connected'] = enabled and name in self._adapter.http_clients
             elif ctype == ConnType.HTTP_SERVER:
-                entry['connected'] = c.get('enable', False)
                 entry['error'] = self._status.get(name, {}).get('error', '')
+                entry['connected'] = enabled and not entry['error']
             result.append(entry)
         return result

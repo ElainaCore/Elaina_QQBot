@@ -1,17 +1,20 @@
-"""拓展模块管理器 — 自动发现、依赖安装、启停管理"""
+"""扩展模块的发现、独立启停和资源清理。"""
 
-import ast
 import asyncio
 import importlib.util
 import inspect
 import json
 import os
 import sys
+from pathlib import Path
+from types import ModuleType
 
 from core.foundation.context import BaseContext
-from core.foundation.logging import EXTENSION, get_logger, report_error
-from core.runtime.extensions.hook import get_hook_manager
-from core.services.files import write_json
+from core.foundation.hooks import get_hook_manager
+from core.foundation.logging import EXTENSION, get_logger, report_error_async
+from core.foundation.python_source import clear_bytecode_cache, read_dict_assignment, valid_extension_path
+from core.foundation.tasks import finish_before_cancel, finish_in_thread
+from core.services.files import DirectoryUpdate, write_json
 
 log = get_logger(EXTENSION, '管理器')
 
@@ -23,50 +26,27 @@ def _async_lifecycle(module, name):
     return callback
 
 
-_DEFAULT_MANIFEST = {
-    'name': '',
-    'description': '',
-    'version': '1.0.0',
-    'author': '',
-}
 _LIFECYCLE_TIMEOUT = 30.0
 
 
-async def _run_lifecycle(callback, *args):
+async def _run_lifecycle(callback, *args, timeout=_LIFECYCLE_TIMEOUT):
     if callback is None:
         return None
-    async with asyncio.timeout(_LIFECYCLE_TIMEOUT):
+    async with asyncio.timeout(timeout):
         return await callback(*args)
 
 
 class ModuleContext(BaseContext):
     """模块上下文"""
 
-    __slots__ = ('_hooks',)
+    __slots__ = ()
 
-    def __init__(self, name, module_dir, hook_manager):
-        super().__init__(name, module_dir, EXTENSION)
-        self._hooks = hook_manager
+    def __init__(self, name, module_dir, hook_manager, *, staged=False):
+        super().__init__(name, module_dir, EXTENSION, hook_manager, staged=staged)
 
     @property
     def module_dir(self):
         return self._root_dir
-
-    def hook(self, hook_name, *, priority=100, timeout=None):
-        def decorator(func):
-            self._hooks.register(hook_name, func, owner=self.name, priority=priority, timeout=timeout)
-            return func
-
-        return decorator
-
-    def register_hook(self, hook_name, callback, *, priority=100, timeout=None):
-        self._hooks.register(hook_name, callback, owner=self.name, priority=priority, timeout=timeout)
-
-    async def emit(self, hook_name, *args, **kwargs):
-        await self._hooks.emit(hook_name, *args, **kwargs)
-
-    async def pipeline(self, hook_name, data):
-        return await self._hooks.pipeline(hook_name, data)
 
 
 class ModuleInfo:
@@ -83,19 +63,23 @@ class ModuleInfo:
         'instance',
         'ctx',
         'error',
+        'lock',
+        'preparing',
     )
 
-    def __init__(self, name, module_dir):
+    def __init__(self, name: str, module_dir: str):
         self.name = name
         self.module_dir = module_dir
         self.display_name = name
         self.description = ''
         self.version = '1.0.0'
         self.author = ''
-        self.module = None
-        self.instance = None
-        self.ctx = None
-        self.error = None
+        self.module: ModuleType | None = None
+        self.instance: object | None = None
+        self.ctx: ModuleContext | None = None
+        self.error: str | None = None
+        self.lock = asyncio.Lock()
+        self.preparing: asyncio.Task | None = None
 
 
 class ModuleManager:
@@ -105,37 +89,90 @@ class ModuleManager:
         if modules_dir:
             self._dir = os.path.abspath(modules_dir)
         else:
-            self._dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'modules')
+            self._dir = str(Path(__file__).absolute().parents[3] / 'modules')
         self._hook_manager = hook_manager or get_hook_manager()
-        self._modules = {}
-        self._lock = asyncio.Lock()
+        self._modules: dict[str, ModuleInfo] = {}
+        self._persist_lock = asyncio.Lock()
+        self._closing = False
         self._enabled_file = os.path.join(self._dir, 'modules_enabled.json')
-        self._enabled_map = {}
+        self._enabled_map: dict[str, bool] = {}
+
+    @property
+    def closing(self) -> bool:
+        return self._closing
 
     async def discover(self):
-        """扫描 modules/ 下所有模块目录"""
-        await asyncio.to_thread(self._discover_sync)
+        """只在线程中做文件扫描，回到事件循环再发布发现结果。"""
+        async with self._persist_lock:
+            self._enabled_map = await asyncio.to_thread(self._load_enabled_map)
+        for info in await asyncio.to_thread(self._discover_sync):
+            self._remember(info)
+        log.info('发现 %d 个模块', len(self._modules))
 
     def _discover_sync(self):
-        self._enabled_map = self._load_enabled_map()
-        if not os.path.isdir(self._dir):
-            os.makedirs(self._dir, exist_ok=True)
-            return
-        for name in sorted(os.listdir(self._dir)):
-            mod_dir = os.path.join(self._dir, name)
-            if not os.path.isdir(mod_dir) or name.startswith('_'):
-                continue
-            if not self._find_entry(mod_dir):
-                continue
-            info = ModuleInfo(name, mod_dir)
-            meta = self._read_manifest(mod_dir)
-            info.display_name = meta.get('name') or name
-            for key in ('description', 'version', 'author'):
-                val = meta.get(key)
-                if val is not None:
-                    setattr(info, key, str(val))
-            self._modules[name] = info
-        log.info(f'发现 {len(self._modules)} 个模块: {", ".join(f"{n}@{m.version}" for n, m in self._modules.items()) or "(无)"}')
+        os.makedirs(self._dir, exist_ok=True)
+        return [info for name in sorted(os.listdir(self._dir)) if (info := self._inspect(name))]
+
+    def _inspect(self, name):
+        if not valid_extension_path(self._dir, name):
+            return None
+        mod_dir = os.path.join(self._dir, name)
+        if not self._find_entry(mod_dir):
+            return None
+        info = ModuleInfo(name, mod_dir)
+        meta = self._read_manifest(mod_dir)
+        info.display_name = str(meta.get('name') or name)
+        for key in ('description', 'version', 'author'):
+            if meta.get(key) is not None:
+                setattr(info, key, str(meta[key]))
+        return info
+
+    def _remember(self, info):
+        current = self._modules.get(info.name)
+        if current and (current.instance is not None or current.lock.locked()):
+            return current
+        self._modules[info.name] = info
+        return info
+
+    async def discover_module(self, name):
+        """上传或新建后刷新指定目录，不替换运行中或正在启停的模块。"""
+        info = await asyncio.to_thread(self._inspect, name)
+        return self._remember(info) if info and not self._closing else None
+
+    async def install(self, name, staged):
+        """在同一模块锁内切换版本。已启用模块必须完成 setup 才能提交更新。"""
+        if not await asyncio.to_thread(valid_extension_path, self._dir, name) or self._closing:
+            raise ValueError('模块名无效或框架正在关闭')
+        target = os.path.join(self._dir, name)
+        info = self._modules.setdefault(name, ModuleInfo(name, target))
+        async with info.lock:
+            if self._closing or self._modules.get(name) is not info:
+                raise RuntimeError('模块状态已变化')
+            running = info.instance is not None
+            update = DirectoryUpdate(staged, target)
+            previous_name = info.display_name
+            try:
+                if running:
+                    await self._close_locked(info)
+                await finish_in_thread(update.install)
+                candidate = await asyncio.to_thread(self._inspect, name)
+                if self._closing or candidate is None:
+                    raise RuntimeError('框架正在关闭或模块入口不存在')
+                info.display_name = candidate.display_name
+                if running and not await self._enable_locked(info):
+                    raise RuntimeError(info.error or '模块启动未完成')
+            except (Exception, asyncio.CancelledError):
+                info.display_name = previous_name
+                await finish_in_thread(update.rollback)
+                if running and not self._closing and info.instance is None:
+                    await self._enable_locked(info)
+                elif not running and not await asyncio.to_thread(self._find_entry, target):
+                    self._modules.pop(name, None)
+                raise
+            info.version, info.author, info.description = candidate.version, candidate.author, candidate.description
+            info.error = None
+            await finish_in_thread(update.commit)
+            return running
 
     def _load_enabled_map(self):
         if not os.path.isfile(self._enabled_file):
@@ -147,18 +184,23 @@ class ModuleManager:
         except Exception:
             return {}
 
-    async def _save_enabled_map(self):
-        try:
-            await write_json(self._enabled_file, self._enabled_map)
-        except Exception as e:
-            log.warning(f'保存模块开关状态失败: {e}')
-
     def is_module_enabled_persist(self, name):
         return self._enabled_map.get(name, False)
 
     async def set_module_enabled_persist(self, name, enabled):
-        self._enabled_map[name] = bool(enabled)
-        await self._save_enabled_map()
+        async with self._persist_lock:
+            if self._closing:
+                return False
+            if self._enabled_map.get(name) is bool(enabled):
+                return True
+            updated = {**self._enabled_map, name: bool(enabled)}
+            try:
+                await write_json(self._enabled_file, updated)
+            except OSError as error:
+                log.warning('保存模块开关失败: %s', error)
+                return False
+            self._enabled_map = updated
+            return True
 
     async def start_enabled(self):
         """启动已启用的模块"""
@@ -169,69 +211,126 @@ class ModuleManager:
             try:
                 await self.enable(name, _persist=False)
             except Exception as e:
-                report_error(EXTENSION, name, e)
+                await report_error_async(EXTENSION, name, e)
 
     async def enable(self, name, _persist=True):
-        """启用模块"""
-        async with self._lock:
-            info = self._modules.get(name)
-            if not info:
-                log.warning(f'模块不存在: {name}')
+        info = self._modules.get(name)
+        if self._closing or not info:
+            return False
+        async with info.lock:
+            if self._closing or self._modules.get(name) is not info:
                 return False
-            if info.instance is not None:
-                return True
-            try:
-                ctx = ModuleContext(info.display_name or name, info.module_dir, self._hook_manager)
-                info.ctx = ctx
-                module = await asyncio.to_thread(self._import_module, name, info.module_dir)
-                info.module = module
-                setup_fn = _async_lifecycle(module, 'setup')
-                result = await _run_lifecycle(setup_fn, ctx)
-                info.instance = result if result is not None else True
-                info.error = None
-                if _persist:
-                    await self.set_module_enabled_persist(name, True)
-                log.info(f'模块已启用: {info.display_name}@{info.version}')
-                return True
-            except Exception as e:
-                self._hook_manager.unregister_owner(info.display_name or name)
-                info.instance = info.ctx = info.module = None
-                sys.modules.pop(f'modules.{name}', None)
-                info.error = str(e)
-                report_error(EXTENSION, name, e)
+            started = info.instance is None
+            if started and not await self._enable_locked(info):
                 return False
+            if not _persist:
+                return True
+            return await finish_before_cancel(asyncio.create_task(self._commit_switch(info, True, started)))
+
+    async def _commit_switch(self, info, enabled, started=False):
+        """写入开关与对应的清理作为一个操作完成，保证持久化失败时可继续使用原状态。"""
+        if not await self.set_module_enabled_persist(info.name, enabled):
+            if started:
+                await self._close_locked(info)
+            return False
+        if not enabled and info.instance is not None:
+            await self._close_locked(info)
+            log.info('模块已禁用: %s', info.display_name)
+        return True
+
+    async def _prepare(self, info):
+        info.ctx = ModuleContext(info.display_name, info.module_dir, self._hook_manager, staged=True)
+        info.module = await finish_in_thread(self._import_module, info.name, info.module_dir)
+        await info.ctx.prepare()
+        return await _run_lifecycle(_async_lifecycle(info.module, 'setup'), info.ctx)
+
+    async def _enable_locked(self, info: ModuleInfo) -> bool:
+        if self._closing:
+            return False
+        caller = asyncio.current_task()
+        if caller is None:
+            raise RuntimeError('模块启用需要在异步任务中执行')
+        cancelling = caller.cancelling()
+        info.preparing = asyncio.create_task(self._prepare(info), name=f'module-setup:{info.name}')
+        try:
+            result = await info.preparing
+            if caller.cancelling() > cancelling:
+                raise asyncio.CancelledError
+            # 等待 setup 时可能已启动停机流程，必须重新检查再发布。
+            if self.closing:
+                return False
+            if info.ctx is None:
+                raise RuntimeError('模块初始化未创建上下文')
+            info.ctx._publish_hooks()
+            info.instance = result if result is not None else True
+            info.error = None
+            log.info('模块已启用: %s@%s', info.display_name, info.version)
+            return True
+        except asyncio.CancelledError:
+            if caller.cancelling() > cancelling:
+                raise
+            if not self.closing:
+                info.error = '模块初始化任务已取消'
+                await report_error_async(EXTENSION, info.name, info.error)
+            return False
+        except Exception as error:
+            info.error = str(error)
+            await report_error_async(EXTENSION, info.name, error)
+            return False
+        finally:
+            info.preparing = None
+            if info.instance is None and info.ctx is not None:
+                await self._close_locked(info)
+
+    async def _close_locked(self, info: ModuleInfo) -> None:
+        if info.ctx is not None:
+            info.ctx._close_hooks()
+        module = info.module
+        info.module = info.instance = info.ctx = None
+        try:
+            if module is not None:
+                teardown = _async_lifecycle(module, 'teardown_on_shutdown') if self._closing else None
+                teardown = teardown or _async_lifecycle(module, 'teardown')
+                await _run_lifecycle(teardown, timeout=3 if self._closing else _LIFECYCLE_TIMEOUT)
+        except asyncio.CancelledError:
+            task = asyncio.current_task()
+            if task is None or task.cancelling():
+                raise
+            log.warning('模块 [%s] 清理时子任务已取消', info.name)
+        except Exception as error:
+            await report_error_async(EXTENSION, info.name, error)
+        finally:
+            prefix = f'modules.{info.name}'
+            for key in tuple(sys.modules):
+                if key == prefix or key.startswith(prefix + '.'):
+                    sys.modules.pop(key, None)
 
     async def disable(self, name, _persist=True):
-        """禁用模块"""
-        async with self._lock:
-            info = self._modules.get(name)
-            if not info or info.instance is None:
-                if _persist:
-                    await self.set_module_enabled_persist(name, False)
+        info = self._modules.get(name)
+        if self._closing or not info:
+            return False
+        async with info.lock:
+            if self._closing or self._modules.get(name) is not info:
                 return False
-            try:
-                teardown_fn = _async_lifecycle(info.module, 'teardown')
-                if teardown_fn:
-                    await _run_lifecycle(teardown_fn)
-            except Exception as e:
-                report_error(EXTENSION, name, e)
-            self._hook_manager.unregister_owner(info.display_name or name)
-            info.instance = info.ctx = None
-            sys.modules.pop(f'modules.{name}', None)
             if _persist:
-                await self.set_module_enabled_persist(name, False)
-            log.info(f'模块已禁用: {info.display_name}')
+                return await finish_before_cancel(asyncio.create_task(self._commit_switch(info, False)))
+            if info.instance is not None:
+                await self._close_locked(info)
             return True
 
-    async def reload(self, name):
-        """重载模块"""
+    async def reload(self, name, *, only_if_enabled=False):
+        """完整重载持有同一把锁，避免禁用与重载交叉后重新启用。"""
         info = self._modules.get(name)
-        if not info:
+        if not info or self._closing:
             return False
-        was_enabled = info.instance is not None
-        if was_enabled:
-            await self.disable(name, _persist=False)
-        return await self.enable(name, _persist=False)
+        async with info.lock:
+            if self._closing or self._modules.get(name) is not info:
+                return False
+            if info.instance is not None:
+                await self._close_locked(info)
+            elif only_if_enabled:
+                return False
+            return await self._enable_locked(info)
 
     def get(self, name):
         info = self._modules.get(name)
@@ -266,8 +365,11 @@ class ModuleManager:
         entry = os.path.join(mod_dir, 'main.py')
         if not os.path.isfile(entry):
             raise FileNotFoundError(f'模块入口不存在: {mod_dir}')
+        clear_bytecode_cache(mod_dir)
         mod_name = f'modules.{name}'
         spec = importlib.util.spec_from_file_location(mod_name, entry, submodule_search_locations=[mod_dir])
+        if spec is None or spec.loader is None:
+            raise ImportError(f'无法创建模块: {mod_name}')
         module = importlib.util.module_from_spec(spec)
         sys.modules[mod_name] = module
         spec.loader.exec_module(module)
@@ -275,25 +377,22 @@ class ModuleManager:
 
     @staticmethod
     def _read_manifest(mod_dir):
-        entry = os.path.join(mod_dir, 'main.py')
-        if not os.path.isfile(entry):
-            return dict(_DEFAULT_MANIFEST)
-        try:
-            with open(entry, encoding='utf-8') as f:
-                tree = ast.parse(f.read())
-            for node in ast.iter_child_nodes(tree):
-                if (
-                    isinstance(node, ast.Assign)
-                    and len(node.targets) == 1
-                    and isinstance(node.targets[0], ast.Name)
-                    and node.targets[0].id == '__module_meta__'
-                ):
-                    return ast.literal_eval(node.value)
-        except Exception:
-            pass
-        return dict(_DEFAULT_MANIFEST)
+        return read_dict_assignment(os.path.join(mod_dir, 'main.py'), '__module_meta__')
+
+    def begin_shutdown(self):
+        """取消尚未发布的初始化。运行中的模块保留到事件和插件清理完成。"""
+        if self._closing:
+            return
+        self._closing = True
+        for info in self._modules.values():
+            if info.preparing is not None:
+                info.preparing.cancel()
+
+    async def _shutdown_module(self, info):
+        async with info.lock:
+            if info.instance is not None:
+                await self._close_locked(info)
 
     async def shutdown(self):
-        """关闭所有已启用模块"""
-        for name in [n for n, i in self._modules.items() if i.instance is not None]:
-            await self.disable(name, _persist=False)
+        self.begin_shutdown()
+        await asyncio.gather(*(self._shutdown_module(info) for info in self._modules.values()))

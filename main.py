@@ -31,7 +31,12 @@ def _relaunch() -> None:
 
 
 def main():
+    # aiohttp 在首次导入时读取此开关。Windows 使用分块发送，避免 Proactor 复用文件缓冲区。
+    if sys.platform == 'win32':
+        os.environ.setdefault('AIOHTTP_NOSENDFILE', '1')
     from core.runtime.application import Application
+
+    application = Application()
 
     async def run_application():
         loop = asyncio.get_running_loop()
@@ -48,8 +53,9 @@ def main():
                 current_loop.default_exception_handler(context)
 
         loop.set_exception_handler(handle_loop_exception)
-        return await Application().start()
+        return await application.start()
 
+    restart = False
     with contextlib.suppress(KeyboardInterrupt):
         restart = asyncio.run(run_application())
     if restart:

@@ -12,14 +12,20 @@ from typing import Any
 from aiohttp import web
 from aiohttp.multipart import BodyPartReader
 
-from web.protocol import json_body
+from core.foundation.json_utils import loads_async
+from core.services.files import read_json, write_json
+from web.protocol import api_response, json_body
 from web.tools import _common
 
 _base_dir = ''
 _chat_cache: dict = {}
+_remarks_lock = asyncio.Lock()
+_remarks_cache: tuple[float, dict] | None = None
+_remarks_revision = 0
 _CHAT_TTL = 10
 _directory_cache: dict[tuple[str, str], tuple[float, dict[str, dict]]] = {}
 _directory_tasks: dict[tuple[str, str], asyncio.Task] = {}
+_stopping = False
 _DIRECTORY_TTL = 600
 _INVALID_NAMES = {'[object Map]', '[object Object]', 'undefined', 'null'}
 _MENTION_RE = re.compile(r'@([0-9]{4,12})')
@@ -79,10 +85,28 @@ def _display_text(value: Any) -> str:
 
 
 def set_context(app_instance, base_dir=''):
-    global _base_dir
+    global _base_dir, _remarks_cache, _remarks_lock, _remarks_revision, _stopping
     _common.set_app(app_instance)
-    if base_dir:
+    _stopping = app_instance is None
+    if base_dir and base_dir != _base_dir:
         _base_dir = base_dir
+        _remarks_lock = asyncio.Lock()
+        _remarks_cache = None
+        _remarks_revision += 1
+        _chat_cache.clear()
+        _directory_cache.clear()
+        _group_member_name_cache.clear()
+
+
+async def shutdown():
+    global _stopping
+    _stopping = True
+    tasks = tuple(_directory_tasks.values())
+    _directory_tasks.clear()
+    for task in tasks:
+        task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 def _api():
@@ -147,10 +171,12 @@ async def _group_member_names(group_id: str, user_ids: set[str], bot_qq: str) ->
         except Exception:
             return user_id, ''
 
-    for user_id, name in await asyncio.gather(*(resolve(value) for value in missing)):
-        if name:
-            result[user_id] = name
-            _common.cache_put(_group_member_name_cache, (bot_qq, group_id, user_id), (now, name))
+    for offset in range(0, len(missing), 8):
+        batch = missing[offset : offset + 8]
+        for user_id, name in await asyncio.gather(*(resolve(value) for value in batch)):
+            if name:
+                result[user_id] = name
+                _common.cache_put(_group_member_name_cache, (bot_qq, group_id, user_id), (now, name))
     return result
 
 
@@ -222,8 +248,8 @@ async def _fetch_directory(api, chat_type: str, bot_qq: str) -> dict[str, dict]:
     cache_key = (str(bot_qq), chat_type)
     now = time.time()
     cached = _directory_cache.get(cache_key)
-    if cached and now - cached[0] < _DIRECTORY_TTL:
-        return cached[1]
+    if _stopping or (cached and now - cached[0] < _DIRECTORY_TTL):
+        return cached[1] if cached else {}
 
     async def load() -> dict[str, dict]:
         response = (
@@ -247,32 +273,24 @@ async def _fetch_directory(api, chat_type: str, bot_qq: str) -> dict[str, dict]:
         return result
 
     task = _directory_tasks.get(cache_key)
-    if cached:
-        if task is None:
-            task = asyncio.create_task(load())
-            _directory_tasks[cache_key] = task
+    if task is None:
+        task = asyncio.create_task(load(), name='panel-directory')
+        _directory_tasks[cache_key] = task
 
-            def finish_refresh(completed: asyncio.Task) -> None:
-                if _directory_tasks.get(cache_key) is completed:
-                    _directory_tasks.pop(cache_key, None)
+        def finish_refresh(completed: asyncio.Task) -> None:
+            if _directory_tasks.get(cache_key) is completed:
+                _directory_tasks.pop(cache_key, None)
                 with contextlib.suppress(Exception, asyncio.CancelledError):
                     _common.cache_put(_directory_cache, cache_key, (time.time(), completed.result()))
 
-            task.add_done_callback(finish_refresh)
+        task.add_done_callback(finish_refresh)
+    if cached:
         return cached[1]
-
-    if task is None:
-        task = asyncio.create_task(load())
-        _directory_tasks[cache_key] = task
     try:
-        result = await task
+        # 多个请求共用一次刷新，单个请求断开时其余请求仍可等待结果。
+        return await asyncio.shield(task)
     except Exception:
-        return cached[1] if cached else {}
-    finally:
-        if _directory_tasks.get(cache_key) is task:
-            _directory_tasks.pop(cache_key, None)
-    _common.cache_put(_directory_cache, cache_key, (time.time(), result))
-    return result
+        return {}
 
 
 def _is_channel_payload(value: Any) -> bool:
@@ -299,19 +317,23 @@ async def _db_chat_stats(chat_type: str, bot_qq: str) -> dict[str, dict]:
         key, where = 'user_id', "user_id != '' AND group_id = ''"
     rows = await _common.query_log(
         'message',
-        f"""SELECT chat_id, id AS last_id, timestamp AS last_time, content AS last_content, raw_data, msg_count
-                   FROM (
-                       SELECT {key} AS chat_id, id, timestamp, content, raw_data,
-                              COUNT(*) OVER (PARTITION BY {key}) AS msg_count,
-                              ROW_NUMBER() OVER (
-                                  PARTITION BY {key} ORDER BY timestamp DESC, id DESC
-                              ) AS row_number
-                       FROM log WHERE {where}
-                   )
-                   WHERE row_number = 1
-                   ORDER BY last_time DESC, last_id DESC""",
+        f"""SELECT stats.chat_id, latest.id AS last_id, latest.timestamp AS last_time,
+                   latest.content AS last_content, latest.raw_data, stats.msg_count
+              FROM (
+                  SELECT {key} AS chat_id, COUNT(*) AS msg_count
+                    FROM log WHERE {where} GROUP BY {key}
+              ) AS stats
+              JOIN log AS latest ON latest.id = (
+                  SELECT id FROM log WHERE {where} AND {key} = stats.chat_id
+                  ORDER BY timestamp DESC, id DESC LIMIT 1
+              )
+             ORDER BY last_time DESC, last_id DESC""",
         bot_qq=bot_qq,
     )
+    return await asyncio.to_thread(_parse_stats, rows, chat_type)
+
+
+def _parse_stats(rows, chat_type):
     result = {}
     for row in rows:
         chat_id = str(row.get('chat_id') or '')
@@ -331,9 +353,8 @@ async def _db_chat_stats(chat_type: str, bot_qq: str) -> dict[str, dict]:
     return result
 
 
-def _directory_chats(chat_type: str, directory: dict[str, dict], stats: dict[str, dict], bot_qq: str) -> list[dict]:
+def _directory_chats(chat_type: str, directory: dict[str, dict], stats: dict[str, dict], bot_qq: str, remarks: dict) -> list[dict]:
     """合并联系人目录与已有消息记录，目录名称已由长缓存提供。"""
-    remarks = _load_remarks()
     chats = []
     for chat_id in dict.fromkeys((*directory.keys(), *stats.keys())):
         item = directory.get(chat_id, {})
@@ -373,15 +394,14 @@ async def _fetch_chats(chat_type, bot_qq=''):
         except Exception:
             return None
 
-    recent_response, directory, stats = await asyncio.gather(
+    recent_response, directory, stats, remarks = await asyncio.gather(
         get_recent(),
         _fetch_directory(api, chat_type, bot_qq),
         _db_chat_stats(chat_type, bot_qq),
+        _load_remarks(),
     )
-    chats_by_id = {
-        item['chat_id']: item
-        for item in _directory_chats(chat_type, directory, stats, bot_qq)
-    }
+    directory_items = await asyncio.to_thread(_directory_chats, chat_type, directory, stats, bot_qq, remarks)
+    chats_by_id = {item['chat_id']: item for item in directory_items}
 
     async def resolve_missing_group_names() -> None:
         if chat_type != 'group' or not _onebot_ok(recent_response):
@@ -415,7 +435,6 @@ async def _fetch_chats(chat_type, bot_qq=''):
         chats.sort(key=lambda item: (item['last_time'], item['nickname']), reverse=True)
         return chats
 
-    remarks = _load_remarks()
     wanted_type = 2 if chat_type == 'group' else 1
     for contact in _onebot_data(recent_response, []) or []:
         if not isinstance(contact, dict) or _is_channel_payload(contact):
@@ -429,7 +448,9 @@ async def _fetch_chats(chat_type, bot_qq=''):
         chat_id = str(contact.get('peerUin') or '')
         if not chat_id or not chat_id.isdigit():
             continue
-        latest = contact.get('lastestMsg') if isinstance(contact.get('lastestMsg'), dict) else {}
+        latest = contact.get('lastestMsg') or contact.get('latestMsg')
+        if not isinstance(latest, dict):
+            latest = {}
         last_time = _timestamp_text(contact.get('msgTime') or latest.get('time'))
         directory_item = directory.get(chat_id, {})
         if chat_type == 'group':
@@ -500,16 +521,19 @@ async def handle_get_chats(request: web.Request):
         chats = c[1]
     else:
         chats = []
+        revision = _remarks_revision
         for bot_qq in bot_ids:
             chats.extend(await _fetch_chats(chat_type, bot_qq))
-        _chat_cache[cache_key] = (now, chats)
+        if revision == _remarks_revision:
+            _common.cache_put(_chat_cache, cache_key, (now, chats), max_size=128)
 
     if search:
         chats = [c for c in chats if search in c['chat_id'].lower() or search in c.get('nickname', '').lower()]
 
     total = len(chats)
     start = (page - 1) * page_size
-    return web.json_response(
+    return await asyncio.to_thread(
+        api_response,
         {
             'success': True,
             'data': {'chats': chats[start : start + page_size], 'total': total, 'page': page, 'page_size': page_size},
@@ -558,9 +582,13 @@ async def _sync_history(events: list, chat_type: str, chat_id: str, bot_qq: str)
     svc = _common.log_service()
     if not svc:
         return
-    valid = [event for event in events if isinstance(event, dict)]
-    valid.sort(key=lambda event: (_event_epoch(event), _event_cursor(event)))
-    entries = [_history_db_entry(event, chat_type, chat_id, bot_qq) for event in valid]
+
+    def prepare_entries():
+        valid = [event for event in events if isinstance(event, dict)]
+        valid.sort(key=lambda event: (_event_epoch(event), _event_cursor(event)))
+        return [_history_db_entry(event, chat_type, chat_id, bot_qq) for event in valid]
+
+    entries = await asyncio.to_thread(prepare_entries)
     await svc.add_many('message', entries, bot_qq=bot_qq, durable=True)
 
 
@@ -587,16 +615,16 @@ async def _history_cursor_seq(
         'message',
         f"""SELECT raw_data FROM log
               WHERE {where}
-                AND (timestamp < ? OR (timestamp = ? AND id <= ?))
+                AND (timestamp, id) <= (?, ?)
                 AND raw_data != ''
               ORDER BY timestamp DESC, id DESC
               LIMIT 20""",
-        (chat_id, cursor[0], cursor[0], cursor[1]),
+        (chat_id, *cursor),
         bot_qq=bot_qq,
     )
     for row in rows:
         try:
-            event = json.loads(row.get('raw_data') or '{}')
+            event = await loads_async(row.get('raw_data') or '{}')
         except (TypeError, ValueError):
             continue
         if isinstance(event, dict) and _event_cursor(event):
@@ -608,8 +636,8 @@ async def _query_db_history(chat_type: str, chat_id: str, bot_qq: str, count: in
     where = 'group_id = ?' if chat_type == 'group' else "user_id = ? AND group_id = ''"
     params: list[Any] = [chat_id]
     if cursor is not None:
-        where += ' AND (timestamp < ? OR (timestamp = ? AND id < ?))'
-        params.extend((cursor[0], cursor[0], cursor[1]))
+        where += ' AND (timestamp, id) < (?, ?)'
+        params.extend(cursor)
     rows = await _common.query_log(
         'message',
         f'SELECT * FROM log WHERE {where} ORDER BY timestamp DESC, id DESC LIMIT ?',
@@ -620,6 +648,15 @@ async def _query_db_history(chat_type: str, chat_id: str, bot_qq: str, count: in
     rows = rows[:count]
     rows.reverse()
 
+    prepared, missing_names, mention_ids = await asyncio.to_thread(_prepare_history, rows, bot_qq)
+    member_names = await _group_member_names(chat_id, mention_ids, bot_qq) if chat_type == 'group' and mention_ids else {}
+    nickname_ids = missing_names | (mention_ids - member_names.keys())
+    nicknames = await _common.batch_nicknames(nickname_ids, bot_qq) if nickname_ids else {}
+    nicknames.update(member_names)
+    return await asyncio.to_thread(_render_history, prepared, bot_qq, nicknames), has_more
+
+
+def _prepare_history(rows, bot_qq):
     missing_names = set()
     prepared = []
     mention_ids: set[str] = set()
@@ -644,14 +681,10 @@ async def _query_db_history(chat_type: str, chat_id: str, bot_qq: str, count: in
         mention_ids.update(_MENTION_RE.findall(str(row.get('content') or '')))
         prepared.append((row, raw, sender, extra, is_self, nickname, user_id))
 
-    member_names = (
-        await _group_member_names(chat_id, mention_ids, bot_qq)
-        if chat_type == 'group' and mention_ids
-        else {}
-    )
-    nickname_ids = missing_names | (mention_ids - member_names.keys())
-    nicknames = await _common.batch_nicknames(nickname_ids, bot_qq) if nickname_ids else {}
-    nicknames.update(member_names)
+    return prepared, missing_names, mention_ids
+
+
+def _render_history(prepared, bot_qq, nicknames):
     messages = []
     for row, raw, sender, extra, is_self, nickname, user_id in prepared:
         segments = _as_list(raw.get('message'))
@@ -699,7 +732,7 @@ async def _query_db_history(chat_type: str, chat_id: str, bot_qq: str, count: in
                 'recalled': extra == 'recalled',
             }
         )
-    return messages, has_more
+    return messages
 
 
 async def handle_get_chat_history(request: web.Request):
@@ -744,7 +777,8 @@ async def handle_get_chat_history(request: web.Request):
 
     last_msg_id = next((item['message_id'] for item in reversed(messages) if not item['is_self']), '')
     oldest_date = messages[0]['timestamp'][:10] if messages else datetime.now().strftime('%Y-%m-%d')
-    return web.json_response(
+    return await asyncio.to_thread(
+        api_response,
         {
             'success': True,
             'data': {
@@ -814,7 +848,7 @@ async def handle_send_message(request: web.Request):
                             return web.json_response({'success': False, 'message': '图片超过 16 MB 限制'}, status=413)
                         if image_data:
                             chunks.append(image_data)
-                    image_data = b''.join(chunks)
+                    image_data = await asyncio.to_thread(b''.join, chunks)
                 elif field_name:
                     fields[field_name] = (await part.read()).decode('utf-8', errors='replace')
         else:
@@ -840,13 +874,8 @@ async def handle_send_message(request: web.Request):
         if not _common.connected_ids():
             return web.json_response({'success': False, 'message': '无可用机器人连接'}, status=400)
 
-        segments = _outbound_segments(
-            content,
-            msg_type,
-            image_data,
-            reply_message_id,
-            reply_message_seq,
-        )
+        args = (content, msg_type, image_data, reply_message_id, reply_message_seq)
+        segments = await asyncio.to_thread(_outbound_segments, *args) if image_data else _outbound_segments(*args)
 
         api = _api()
         if chat_type == 'group':
@@ -881,25 +910,24 @@ async def handle_recall_message(request: web.Request):
         return web.json_response({'success': False, 'message': str(e)}, status=500)
     if resp and resp.get('retcode') == 0:
         with contextlib.suppress(Exception):
-            await _mark_recalled(message_id, bot_qq)
+            await _mark_recalled(message_id, bot_qq, body.get('chat_type'), body.get('chat_id'))
         return web.json_response({'success': True})
     error = (resp or {}).get('message') or (resp or {}).get('wording') or (resp or {}).get('error') or '撤回失败'
     return web.json_response({'success': False, 'message': str(error)})
 
 
-async def _mark_recalled(message_id, bot_qq=''):
+async def _mark_recalled(message_id, bot_qq='', chat_type='', chat_id=''):
     svc = _common.log_service()
     if not svc:
         return
-    with contextlib.suppress(Exception):
-        await svc.execute('message', "UPDATE log SET extra='recalled' WHERE message_id=?", (str(message_id),), bot_qq=str(bot_qq or _primary_id()))
+    await svc.mark_recalled(
+        _common.resolve_bot_qq(bot_qq or _primary_id()), str(message_id),
+        group_id=chat_id if chat_type == 'group' else '',
+        user_id=chat_id if chat_type in ('user', 'private') else '',
+    )
 
 
 # ──────────── 群备注 ────────────
-
-_remarks_cache = None
-_remarks_ts = 0.0
-
 
 def _remarks_path():
     return os.path.join(_base_dir, 'data', 'group_remarks.json')
@@ -915,34 +943,47 @@ def _remark_qq(val):
     return val.get('qq', '') if isinstance(val, dict) else ''
 
 
-def _load_remarks() -> dict:
-    global _remarks_cache, _remarks_ts
-    now = time.time()
-    if _remarks_cache is not None and now - _remarks_ts < 60:
-        return _remarks_cache
-    path = _remarks_path()
-    data = {}
-    if os.path.isfile(path):
-        with contextlib.suppress(Exception), open(path, encoding='utf-8') as f:
-            d = json.load(f)
-            data = d if isinstance(d, dict) else {}
-    _remarks_cache = data
-    _remarks_ts = now
-    return data
+async def _load_remarks() -> dict:
+    global _remarks_cache
+    async with _remarks_lock:
+        if _remarks_cache is not None and time.monotonic() - _remarks_cache[0] < 60:
+            return _remarks_cache[1]
+        try:
+            data: object = await read_json(_remarks_path(), default={})
+        except (OSError, ValueError, RecursionError):
+            return {}
+        remarks = _as_dict(data)
+        _remarks_cache = time.monotonic(), remarks
+        return remarks
 
 
-def _save_remarks(remarks):
-    global _remarks_cache, _remarks_ts
-    path = _remarks_path()
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, 'w', encoding='utf-8') as f:
-        json.dump(remarks, f, ensure_ascii=False, indent=2)
-    _remarks_cache = remarks
-    _remarks_ts = time.time()
+async def _change_remark(gid: str, value: dict | None) -> None:
+    """把读取、修改和原子写入放在同一把锁内，避免并发修改互相覆盖。"""
+    global _remarks_cache, _remarks_revision
+    async with _remarks_lock:
+        path = _remarks_path()
+        try:
+            remarks: object = await read_json(path, default={})
+            if not isinstance(remarks, dict):
+                raise ValueError
+        except (ValueError, RecursionError) as exc:
+            raise web.HTTPConflict(reason='群备注文件格式异常，已保留原文件') from exc
+        if value is None:
+            remarks.pop(gid, None)
+        else:
+            remarks[gid] = value
+        try:
+            await write_json(path, remarks)
+        finally:
+            # 任务取消时，后台写入可能已经提交。
+            _remarks_cache = None
+            _remarks_revision += 1
+            _chat_cache.clear()
+        _remarks_cache = time.monotonic(), remarks
 
 
 async def handle_get_remarks(request: web.Request):
-    return web.json_response({'success': True, 'data': await asyncio.to_thread(_load_remarks)})
+    return web.json_response({'success': True, 'data': await _load_remarks()})
 
 
 async def handle_set_remark(request: web.Request):
@@ -952,21 +993,16 @@ async def handle_set_remark(request: web.Request):
     qq = body.get('qq', '')
     if not gid:
         return web.json_response({'success': False, 'message': '缺少群号'}, status=400)
-    remarks = dict(await asyncio.to_thread(_load_remarks))
-    remarks[gid] = {'name': name, 'qq': qq}
-    await asyncio.to_thread(_save_remarks, remarks)
-    _chat_cache.clear()
+    await _change_remark(gid, {'name': name, 'qq': qq})
     return web.json_response({'success': True})
 
 
 async def handle_delete_remark(request: web.Request):
     body = await json_body(request)
     gid = str(body.get('group_id', '') or body.get('chat_id', ''))
-    remarks = dict(await asyncio.to_thread(_load_remarks))
-    if gid in remarks:
-        del remarks[gid]
-        await asyncio.to_thread(_save_remarks, remarks)
-        _chat_cache.clear()
+    if not gid:
+        return web.json_response({'success': False, 'message': '缺少群号'}, status=400)
+    await _change_remark(gid, None)
     return web.json_response({'success': True})
 
 

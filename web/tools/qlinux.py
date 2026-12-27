@@ -6,6 +6,8 @@ import logging
 
 from aiohttp import web
 
+from core.runtime.qlinux.runner import RunnerUnavailableError
+from core.runtime.qlinux.signing import SignConfigError
 from web.protocol import error, json_body, ok
 from web.tools._common import get_app
 
@@ -23,12 +25,28 @@ async def handle_qlinux_accounts(request: web.Request) -> web.Response:
     mgr = _manager(request)
     if mgr is None:
         return error('QLinux 渠道未启用 (settings.qlinux.enabled)', status=404)
-    accounts = mgr.list_accounts()
-    if mgr._rpc is None or not mgr._rpc.alive:
-        # runner 未启动时异步拉起 (首启自动下载, 不阻塞响应)
-        import asyncio
-        asyncio.get_running_loop().create_task(mgr.ensure_started())
-    return ok(accounts=accounts, version=mgr_version(mgr))
+    runner = await mgr.runner_status()
+    return ok(accounts=mgr.list_accounts(), version=mgr_version(mgr), running=mgr.running, sign=mgr.sign_status(), runner=runner)
+
+
+async def handle_qlinux_runner_download(request: web.Request) -> web.Response:
+    """只在管理员点击下载时安装当前平台的固定版本。"""
+    mgr = _manager(request)
+    if mgr is None:
+        return error('QLinux 渠道未启用', status=404)
+    try:
+        runner = await mgr.request_runner_download()
+    except RunnerUnavailableError as exc:
+        return error(str(exc), status=409)
+    return ok(runner=runner, message=runner['message'])
+
+
+async def handle_qlinux_sign_health(request: web.Request) -> web.Response:
+    """只探测配置的签名服务，不传入账号数据。"""
+    mgr = _manager(request)
+    if mgr is None:
+        return error('QLinux 渠道未启用', status=404)
+    return ok(sign=await mgr.probe_sign(), version=mgr_version(mgr))
 
 
 def mgr_version(mgr) -> str:
@@ -49,7 +67,14 @@ async def handle_qlinux_create(request: web.Request) -> web.Response:
         return error('bot_id 长度不能超过 80 个字符')
     if bot_id in {a['bot_id'] for a in mgr.list_accounts()}:
         return error('账号 ID 已存在')
-    acc = await mgr.create_account(bot_id)
+    try:
+        acc = await mgr.create_account(bot_id)
+    except (RunnerUnavailableError, SignConfigError) as exc:
+        return error(str(exc), status=409)
+    except ValueError as exc:
+        return error(str(exc))
+    except (RuntimeError, OSError, TimeoutError) as exc:
+        return error(f'QLinux 启动失败，{exc}', status=502)
     return ok(bot_id=acc.get('bot_id', bot_id), message='QLinux 账号已创建')
 
 
@@ -62,7 +87,12 @@ async def handle_qlinux_login_qr(request: web.Request) -> web.Response:
     bot_id = str(body.get('bot_id') or '').strip()
     if bot_id not in {a['bot_id'] for a in mgr.list_accounts()}:
         return error('账号不存在')
-    result = await mgr.login_qr(bot_id)
+    try:
+        result = await mgr.login_qr(bot_id)
+    except (RunnerUnavailableError, SignConfigError) as exc:
+        return error(str(exc), status=409)
+    except (RuntimeError, OSError, TimeoutError):
+        return error('协议端无法发起扫码，请检查签名配置和运行状态', status=502)
     already_running = bool(result.get('already_running'))
     return ok(
         {
@@ -93,7 +123,12 @@ async def handle_qlinux_login_password(request: web.Request) -> web.Response:
         return error('密码长度不能超过 1024 个字符', status=400)
     if bot_id not in {a['bot_id'] for a in mgr.list_accounts()}:
         return error('账号不存在', status=404)
-    result = await mgr.login_password(bot_id, uin, password)
+    try:
+        result = await mgr.login_password(bot_id, uin, password)
+    except (RunnerUnavailableError, SignConfigError) as exc:
+        return error(str(exc), status=409)
+    except (RuntimeError, OSError, TimeoutError):
+        return error('协议端无法发起登录，请检查签名配置和运行状态', status=502)
     return ok({'started': bool(result.get('started', True)), 'bot_id': bot_id},
               message='登录流程已发起, 可能需要验证码')
 
@@ -104,13 +139,15 @@ async def handle_qlinux_qr(request: web.Request) -> web.Response:
     if mgr is None:
         return error('QLinux 渠道未启用', status=404)
     bot_id = request.query.get('bot_id', '')
-    cache = mgr.get_qr_image(bot_id)
-    if not cache:
-        return error('暂无二维码 (尚未发起扫码登录或已过期)')
-    acc = next((a for a in mgr.list_accounts() if a['bot_id'] == bot_id), {})
-    return ok(png_base64=cache.get('png_base64', ''), url=cache.get('url', ''),
-              status=acc.get('status', ''), state=acc.get('last_state'),
-              error=acc.get('last_error'))
+    cache = mgr.get_qr_image(bot_id) or {}
+    acc = next((a for a in mgr.list_accounts() if a['bot_id'] == bot_id), None)
+    if not acc:
+        return error('账号不存在', status=404)
+    response = ok(png_base64=cache.get('png_base64', ''), url=cache.get('url', ''),
+                  status=acc.get('status', ''), state=acc.get('last_state'),
+                  error=acc.get('last_error'))
+    response.headers['Cache-Control'] = 'no-store'
+    return response
 
 
 async def handle_qlinux_submit(request: web.Request) -> web.Response:
@@ -138,6 +175,8 @@ async def handle_qlinux_submit(request: web.Request) -> web.Response:
             result = await mgr.submit_sms(bot_id, code)
         else:
             return error('type 必须是 captcha 或 sms')
+    except (RunnerUnavailableError, SignConfigError) as exc:
+        return error(str(exc), status=409)
     except Exception as e:  # noqa: BLE001
         return error(str(e))
     return ok(**(result or {}), message='验证码已提交')

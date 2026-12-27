@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import struct
+import sys
 from dataclasses import dataclass, field
 
 log = logging.getLogger('ElainaQQ.embedded_qq.hook')
@@ -89,7 +90,7 @@ class HookPipe:
 
     def __init__(self, name: str) -> None:
         self.name = name
-        self._handle = None
+        self._handle: int | None = None
         self._buffer = b''
         self._closed = False
 
@@ -99,6 +100,8 @@ class HookPipe:
 
     def connect(self) -> bool:
         """打开命名管道（同步，在线程中调用）。"""
+        if sys.platform != 'win32':
+            return False
         import ctypes
 
         gen = ctypes.WinDLL('kernel32', use_last_error=True)
@@ -118,6 +121,8 @@ class HookPipe:
         return await asyncio.to_thread(self.connect)
 
     def _read_once(self) -> bytes:
+        if sys.platform != 'win32':
+            raise OSError('当前平台不支持 Windows 命名管道')
         import ctypes
 
         gen = ctypes.WinDLL('kernel32', use_last_error=True)
@@ -133,6 +138,8 @@ class HookPipe:
         return out.raw[:got.value]
 
     def _write_all(self, data: bytes) -> None:
+        if sys.platform != 'win32':
+            raise OSError('当前平台不支持 Windows 命名管道')
         import ctypes
 
         gen = ctypes.WinDLL('kernel32', use_last_error=True)
@@ -188,6 +195,8 @@ class HookPipe:
 
 
 def _close_handle(handle) -> None:
+    if sys.platform != 'win32':
+        return
     import ctypes
 
     ctypes.WinDLL('kernel32', use_last_error=True).CloseHandle(handle)

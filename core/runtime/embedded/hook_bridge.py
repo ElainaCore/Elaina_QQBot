@@ -55,7 +55,7 @@ PKG_PRIVATE_FILE = 529
 MESSAGE_EVENTS = frozenset({82, 166, 141, 208, 529})
 SYSTEM_EVENTS = frozenset({PKG_GROUP_SELF_JOINED, PKG_GROUP_INVITE})
 
-EVENT_DISPATCHER = Callable[[dict], Awaitable[None]]
+EVENT_DISPATCHER = Callable[[dict], Awaitable[bool | None]]
 DISCONNECT_HANDLER = Callable[[], Awaitable[None] | None]
 
 
@@ -91,6 +91,7 @@ class HookBridge:
         self.pid = pid
         self.on_event = on_event
         self.on_disconnect = on_disconnect
+        self.on_login_state: Callable[[], None] | None = None
         self.status = HookStatus(pid=pid)
         self._control = HookPipe(control_pipe_name(pid))
         self._recv = HookPipe(recv_pipe_name(pid))
@@ -113,7 +114,8 @@ class HookBridge:
         recv_ok = await self._recv.connect_async()
         self.status.control_open = control_ok
         self.status.recv_open = recv_ok
-        if not control_ok:
+        if not control_ok or not recv_ok:
+            await self.close()
             return False
         if self._pump_task is None or self._pump_task.done():
             self._pump_task = asyncio.create_task(self._pump_loop(), name=f'hook-pump-{self.pid}')
@@ -195,6 +197,8 @@ class HookBridge:
                 self.status.uin = frame.msg
             elif frame.value0:
                 self.status.uin = str(frame.value0)
+            if self.on_login_state:
+                self.on_login_state()
             return
         if op == OP_PACKET:
             self.status.packet_count += 1

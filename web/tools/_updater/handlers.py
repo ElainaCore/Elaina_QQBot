@@ -6,11 +6,13 @@ import logging
 import os
 import tempfile
 from datetime import datetime, timedelta, timezone
-from typing import cast
+from pathlib import Path
 
 from aiohttp import BodyPartReader, web
 
+from core.foundation.tasks import finish_in_thread
 from web.protocol import json_body
+from web.tools._common import create_temporary
 
 log = logging.getLogger('ElainaQQ.web.updater')
 
@@ -35,12 +37,22 @@ def _remove_upload(path: str) -> None:
         os.remove(path)
 
 
-def set_context(app_instance, base_dir: str):
+def set_context(app_instance, base_dir: str, *, updater=None):
     global _base_dir, _updater
     _base_dir = base_dir
     from web.tools._updater.framework import FrameworkUpdater
 
-    _updater = FrameworkUpdater(base_dir, request_restart=app_instance.request_restart)
+    if updater is None and app_instance is not None:
+        updater = FrameworkUpdater(base_dir, request_restart=app_instance.request_restart)
+    _updater = updater
+
+
+async def shutdown():
+    from web.tools._updater.mirror import stop_mirror_test
+
+    if _updater is not None:
+        await _updater.shutdown()
+    await stop_mirror_test()
 
 
 def _get_updater():
@@ -55,7 +67,7 @@ def _get_updater():
 async def handle_detect_environment(request: web.Request):
     from web.tools._updater.mirror import detect_environment
 
-    return web.json_response({'success': True, 'data': detect_environment()})
+    return web.json_response({'success': True, 'data': await asyncio.to_thread(detect_environment, _base_dir)})
 
 
 # ==================== 更新日志 ====================
@@ -111,7 +123,7 @@ async def handle_get_changelog(request: web.Request):
 
 async def handle_get_current_version(request: web.Request):
     try:
-        info = _get_updater().get_version_info()
+        info = await asyncio.to_thread(_get_updater().get_version_info)
         return web.json_response({'success': True, 'data': info})
     except Exception as e:
         return web.json_response({'success': False, 'message': str(e)}, status=500)
@@ -142,32 +154,22 @@ async def handle_get_update_progress(request: web.Request):
 
 
 async def handle_start_update(request: web.Request):
-    try:
-        body = await json_body(request)
-    except Exception:
-        body = {}
-
+    body = await json_body(request)
     updater = _get_updater()
-
-    # 设置自定义镜像；空字符串用于清除固定线路并恢复自动选择。
-    if 'mirror' in body:
-        await asyncio.to_thread(updater.set_custom_mirror, body.get('mirror') or '')
-
-    skip_backup = body.get('skip_backup', False)
-    auto_restart = body.get('auto_restart', False)
+    skip_backup = body.get('skip_backup') is True
+    auto_restart = body.get('auto_restart') is True
 
     async def _do_update():
-        try:
-            if body.get('force'):
-                await updater.force_update(skip_backup=skip_backup, auto_restart=auto_restart)
-            elif body.get('version'):
-                await updater.update_to_version(body['version'], skip_backup=skip_backup, auto_restart=auto_restart)
-            else:
-                await updater.update_to_latest(skip_backup=skip_backup, auto_restart=auto_restart)
-        except Exception as e:
-            updater._report('failed', f'更新出错: {e}', 0)
+        if 'mirror' in body:
+            await finish_in_thread(updater.set_custom_mirror, body.get('mirror') or '')
+        if body.get('force'):
+            return await updater.force_update(skip_backup=skip_backup, auto_restart=auto_restart)
+        if body.get('version'):
+            return await updater.update_to_version(body['version'], skip_backup=skip_backup, auto_restart=auto_restart)
+        return await updater.update_to_latest(skip_backup=skip_backup, auto_restart=auto_restart)
 
-    asyncio.ensure_future(_do_update())
+    if not updater.start_job(_do_update):
+        return web.json_response({'success': False, 'message': '已有更新任务或框架正在关闭'}, status=409)
     return web.json_response({'success': True, 'message': '更新已开始'})
 
 
@@ -209,7 +211,7 @@ async def handle_test_mirrors(request: web.Request):
     from web.tools._updater.mirror import _test_one_mirror, clear_mirror_cache
     from web.tools._updater.shared import GITHUB_FILE_MIRRORS
 
-    clear_mirror_cache()
+    await finish_in_thread(clear_mirror_cache)
     resp = web.StreamResponse()
     resp.content_type = 'text/event-stream'
     resp.headers['Cache-Control'] = 'no-cache'
@@ -268,7 +270,7 @@ async def handle_set_custom_mirror(request: web.Request):
     except Exception:
         body = {}
     mirror = body.get('mirror', '')
-    await asyncio.to_thread(_get_updater().set_custom_mirror, mirror)
+    await finish_in_thread(_get_updater().set_custom_mirror, mirror)
     return web.json_response({'success': True, 'message': f'已设置自定义镜像: {mirror or "(自动选择)"}'})
 
 
@@ -280,8 +282,8 @@ async def handle_upload_update(request: web.Request):
     updater = _get_updater()
 
     reader = await request.multipart()
-    field = cast(BodyPartReader, await reader.next())
-    if not field or field.name != 'file':
+    field = await reader.next()
+    if not isinstance(field, BodyPartReader) or field.name != 'file':
         return web.json_response({'success': False, 'message': '缺少文件'}, status=400)
 
     filename = os.path.basename((field.filename or '').replace('\\', '/'))
@@ -290,54 +292,43 @@ async def handle_upload_update(request: web.Request):
 
     # 保存到临时文件
     upload_dir = os.path.join(_base_dir, 'data', 'temp_update')
-    filepath = await asyncio.to_thread(_create_upload_path, upload_dir)
-
+    filepath = await create_temporary(_create_upload_path, _remove_upload, upload_dir)
+    accepted = False
     try:
         uploaded = 0
-        max_upload = 512 * 1024 * 1024
-        while True:
-            chunk = await field.read_chunk(size=1024 * 1024)
-            if not chunk:
-                break
+        while chunk := await field.read_chunk(size=1024 * 1024):
             uploaded += len(chunk)
-            if uploaded > max_upload:
-                raise ValueError('更新包超过 512 MB 限制')
-            await asyncio.to_thread(_append_upload, filepath, chunk)
-    except ValueError as e:
-        await asyncio.to_thread(_remove_upload, filepath)
-        return web.json_response({'success': False, 'message': str(e)}, status=413)
-    except Exception as e:
-        await asyncio.to_thread(_remove_upload, filepath)
-        return web.json_response({'success': False, 'message': f'保存文件失败: {e}'}, status=500)
+            if uploaded > 512 * 1024 * 1024:
+                return web.json_response({'success': False, 'message': '更新包超过 512 MB 限制'}, status=413)
+            await finish_in_thread(_append_upload, filepath, chunk)
 
-    # 读取额外字段
-    version_name = None
-    skip_backup = False
-    auto_restart = False
-    while True:
-        field = cast(BodyPartReader, await reader.next())
-        if field is None:
-            break
-        val = (await field.read()).decode('utf-8', errors='ignore')
-        if field.name == 'version_name':
-            version_name = val.strip() or None
-        elif field.name == 'skip_backup':
-            skip_backup = val.lower() in ('true', '1', 'yes')
-        elif field.name == 'auto_restart':
-            auto_restart = val.lower() in ('true', '1', 'yes')
+        options: dict[str, str] = {}
+        async for option in reader:
+            if not isinstance(option, BodyPartReader) or option.name not in ('version_name', 'skip_backup', 'auto_restart'):
+                continue
+            value = bytearray()
+            while chunk := await option.read_chunk(size=8192):
+                if len(value) + len(chunk) > 4096:
+                    return web.json_response({'success': False, 'message': '更新参数过长'}, status=400)
+                value.extend(chunk)
+            try:
+                options[option.name] = value.decode('utf-8').strip()
+            except UnicodeDecodeError:
+                return web.json_response({'success': False, 'message': '更新参数需要使用 UTF-8 编码'}, status=400)
 
-    def _do():
-        try:
-            updater.update_from_upload(
+        async def _do_upload():
+            return await finish_in_thread(
+                updater.update_from_upload,
                 filepath,
-                version_name,
-                skip_backup=skip_backup,
-                auto_restart=auto_restart,
+                options.get('version_name'),
+                options.get('skip_backup', '').lower() in ('true', '1', 'yes'),
+                options.get('auto_restart', '').lower() in ('true', '1', 'yes'),
             )
-        except Exception as e:
-            updater._report('failed', f'更新出错: {e}', 0)
-        finally:
-            _remove_upload(filepath)
 
-    asyncio.create_task(asyncio.to_thread(_do), name='framework-upload-update')
-    return web.json_response({'success': True, 'message': '上传成功，开始更新'})
+        accepted = updater.start_job(_do_upload, upload=Path(filepath))
+        if not accepted:
+            return web.json_response({'success': False, 'message': '已有更新任务或框架正在关闭'}, status=409)
+        return web.json_response({'success': True, 'message': '上传成功，开始更新'})
+    finally:
+        if not accepted:
+            await finish_in_thread(_remove_upload, filepath)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -34,7 +35,7 @@ class QQLauncher:
     @staticmethod
     def _read_json(path: Path) -> dict:
         try:
-            value = json.loads(path.read_text(encoding='utf-8'))
+            value = json.loads(path.read_text(encoding='utf-8-sig'))
         except (OSError, UnicodeError, ValueError) as exc:
             raise RuntimeError(f'读取 QQ 版本信息失败: {path}: {exc}') from exc
         if not isinstance(value, dict):
@@ -90,7 +91,7 @@ class QQLauncher:
     def validate_windows_version(self) -> str:
         version = self.windows_version()
         if version not in self.windows_supported_versions():
-            raise RuntimeError(f'当前 Windows QQ 版本 {version} 暂不兼容，无法启动 HookQQ')
+            raise RuntimeError(f'当前 Windows QQ {version} 不在内置兼容表中，请从接入中心安装内置兼容版或使用外部 OneBot')
         return version
 
     def app_dir(self) -> Path:
@@ -139,11 +140,13 @@ class QQLauncher:
         package_path = app_dir / 'package.json'
         loader_name = 'elainaqq-loader.cjs'
         loader_path = app_dir / loader_name
-        package_text = package_path.read_text(encoding='utf-8')
+        package_text = package_path.read_text(encoding='utf-8-sig')
         package = json.loads(package_text)
         backup = package_path.with_name('package.json.elainaqq-original')
         original_main = package.get('main', '')
-        if backup.is_file():
+        if original_main == f'./{loader_name}' and not backup.is_file():
+            raise RuntimeError('QQ 原始入口备份缺失，请重新安装客户端')
+        if original_main == f'./{loader_name}' and backup.is_file():
             with contextlib.suppress(OSError, ValueError):
                 original_main = json.loads(backup.read_text(encoding='utf-8')).get(
                     'main',
@@ -225,7 +228,7 @@ class QQLauncher:
             '  // 失败不设 exitCode，避免 QQ 整体退出\n'
             '}\n'
         )
-        if not loader_path.is_file() or loader_path.read_text(encoding='utf-8') != loader_text:
+        if not loader_path.is_file() or loader_path.read_text(encoding='utf-8-sig') != loader_text:
             loader_path.write_text(loader_text, encoding='utf-8')
         grab_preload_src = Path(__file__).parents[1] / 'qq' / 'grab_preload.cjs'
         if grab_preload_src.is_file():
@@ -234,7 +237,7 @@ class QQLauncher:
                 shutil.copyfile(grab_preload_src, grab_preload_dst)
         expected_main = f'./{loader_name}'
         if package.get('main') != expected_main:
-            if not backup.exists():
+            if original_main and original_main != expected_main:
                 backup_package = dict(package)
                 backup_package['main'] = original_main
                 backup.write_text(
@@ -252,108 +255,13 @@ class QQLauncher:
         """框架仓库根目录（core/runtime/qq/launcher.py 向上三级）。"""
         return Path(__file__).resolve().parents[3]
 
-    _SIGN_PATCH_OFFSET = 0x514317  # QQNT.dll 内 IsSignVerifySkipped 调用后的 test al,al 文件偏移
-    _SIGN_PATCH_CONTEXT = b'\x84\xc0\x0f\x85'  # test al,al; jne rel32（打补丁前的特征）
-    _SIGN_PATCH_NEW = b'\x0c\x01'  # or al,1（al=1 且 ZF=0 → jne 恒跳转，无条件跳过验签）
-
-    def _windows_qqnt_dll(self) -> Path | None:
-        """定位当前 QQ 布局下的 QQNT.dll（主流：versions/<ver>/QQNT.dll）。"""
-        candidates: list[Path] = []
-        try:
-            app_dir = self.app_dir()
-        except (RuntimeError, FileNotFoundError):
-            # 版本不在兼容表时 app_dir 会拋错；直接扫 versions 目录兼容新版本。
-            candidates.extend((self.executable.parent / 'versions').glob('*/QQNT.dll'))
-        else:
-            candidates.extend((
-                app_dir.parent / 'QQNT.dll',
-                app_dir.parent.parent / 'QQNT.dll',
-                self.executable.parent / 'QQNT.dll',
-            ))
-        candidates.extend((self.executable.parent / 'versions').glob('*/QQNT.dll'))
-        for candidate in candidates:
-            if candidate.is_file():
-                return candidate
-        return None
-
-    def apply_windows_sign_patch(self) -> None:
-        """跳过 QQNT.dll 的 resources 清单验签（仅限 hook-runtime 副本调用）。"""
-        if sys.platform != 'win32':
-            return
-        dll_path = self._windows_qqnt_dll()
-        if dll_path is None:
-            return
-        offset = self._SIGN_PATCH_OFFSET
-        context = self._SIGN_PATCH_CONTEXT
-        new = self._SIGN_PATCH_NEW
-        try:
-            raw = bytearray(dll_path.read_bytes())
-        except OSError as exc:
-            log.warning('QQNT.dll 验签补丁读取失败: %s (%s)', dll_path, exc)
-            return
-        current = bytes(raw[offset:offset + len(context)])
-        if current == new + context[2:]:
-            return  # 已补丁
-        if current != context:
-            log.warning(
-                'QQNT.dll 验签补丁特征不匹配（QQ 可能已更新），跳过: %s offset=0x%X got=%s',
-                dll_path, offset, current.hex(),
-            )
-            return
-        backup = dll_path.with_name(dll_path.name + '.elainaqq-bak')
-        if not backup.is_file():
-            try:
-                shutil.copyfile(dll_path, backup)
-            except OSError as exc:
-                log.warning('QQNT.dll 备份失败，跳过验签补丁: %s', exc)
-                return
-        raw[offset:offset + len(new)] = new
-        temporary = dll_path.with_name(dll_path.name + '.elainaqq.tmp')
-        try:
-            temporary.write_bytes(bytes(raw))
-            os.replace(temporary, dll_path)
-        except OSError as exc:
-            with contextlib.suppress(OSError):
-                temporary.unlink(missing_ok=True)
-            log.warning('QQNT.dll 验签补丁写入失败: %s (%s)', dll_path, exc)
-            return
-        log.info('QQNT.dll 验签补丁已应用: %s', dll_path)
-
-    def hook_runtime(self) -> QQLauncher:
-        """Windows Hook 启动模式：复制 QQ 到框架隔离运行时并打验签补丁。"""
-        package_path = self.app_dir() / 'package.json'
-        runtime_root = self._framework_root() / 'data' / 'qq' / 'runtime' / 'hook-runtime'
-        target_dir = runtime_root / self.executable.parent.name
-        target_executable = target_dir / self.executable.name
-        marker = target_dir / '.elainaqq-source.json'
-        source_state = {
-            'executable': str(self.executable),
-            'mtime_ns': self.executable.stat().st_mtime_ns,
-            'size': self.executable.stat().st_size,
-            'package_mtime_ns': package_path.stat().st_mtime_ns,
-            'package_size': package_path.stat().st_size,
-        }
-        current_state = None
-        if marker.is_file():
-            try:
-                current_state = json.loads(marker.read_text(encoding='utf-8'))
-            except (OSError, ValueError):
-                current_state = None
-        if not target_executable.is_file() or current_state != source_state:
-            runtime_root.mkdir(parents=True, exist_ok=True)
-            log.info('Hook 启动模式：复制 QQ 到隔离运行时 %s（首次或 QQ 更新后约需 1-3 分钟）', target_dir)
-            shutil.copytree(self.executable.parent, target_dir, dirs_exist_ok=True, symlinks=True)
-            marker.write_text(json.dumps(source_state, ensure_ascii=False, indent=2), encoding='utf-8')
-        launcher = QQLauncher(target_executable, self.bridge_entry)
-        launcher.apply_windows_sign_patch()
-        return launcher
-
     def _linux_command(
         self,
         data_dir: Path,
         quick_login: str = '',
         display: str = '',
     ) -> list[str]:
+        display = display or os.environ.get('DISPLAY', '')
         self.install_loader()
         if display:
             self.launch_env = {
@@ -388,6 +296,11 @@ class QQLauncher:
                 str(self.executable),
                 '--no-sandbox',
             ]
+        command.append(f'--user-data-dir={data_dir / "chromium"}')
+        version = self._read_json(self.app_dir() / 'package.json').get('version')
+        if version:
+            self.launch_env['QQ_VERSION'] = str(version)
+        self.launch_env['QQ_PATH'] = str(self.executable)
         if quick_login:
             command.extend(('-q', quick_login))
         return command
@@ -400,7 +313,11 @@ class QQLauncher:
 
         runtime_root = Path(runtime_root).resolve()
         runtime_root.mkdir(parents=True, exist_ok=True)
-        target_dir = runtime_root / self.executable.parent.name
+        # 不复用旧 Hook 副本，也不能让不同安装路径中的同名 QQ 相互覆盖。
+        identity = f'{self.executable}:{package_path.stat().st_mtime_ns}:{self.executable.stat().st_mtime_ns}'
+        target_dir = runtime_root / hashlib.sha256(identity.encode()).hexdigest()[:20]
+        if target_dir.is_symlink() or target_dir.resolve().parent != runtime_root or target_dir.is_relative_to(self.executable.parent):
+            raise RuntimeError('QQ 隔离目录不能位于源目录中或指向其他目录')
         target_executable = target_dir / self.executable.name
         marker = target_dir / '.elainaqq-source.json'
         source_state = {
@@ -417,7 +334,13 @@ class QQLauncher:
             except (OSError, ValueError):
                 current_state = None
         if not target_executable.is_file() or current_state != source_state:
-            shutil.copytree(self.executable.parent, target_dir, dirs_exist_ok=True, symlinks=True)
+            if target_dir.exists():
+                raise RuntimeError(f'QQ 隔离目录不完整，请先移走目录再重试: {target_dir}')
+            try:
+                shutil.copytree(self.executable.parent, target_dir, symlinks=True)
+            except Exception:
+                shutil.rmtree(target_dir, ignore_errors=True)
+                raise
             marker.write_text(json.dumps(source_state, ensure_ascii=False, indent=2), encoding='utf-8')
         launcher = QQLauncher(target_executable, self.bridge_entry)
         app_dir = launcher.app_dir()
@@ -445,7 +368,7 @@ class QQLauncher:
             return self._linux_command(data_dir, quick_login, linux_display)
         if sys.platform == 'win32':
             version = self.validate_windows_version()
-            self.launch_env = {'QQ_VERSION': version}
+            self.launch_env = {'QQ_VERSION': version, 'QQ_PATH': str(self.executable)}
             self.install_loader()
             grab_preload = self.app_dir() / 'elainaqq-grab-preload.cjs'
             if grab_preload.is_file() and os.environ.get('ELAINAQQ_GRAB_DISABLE') != '1':

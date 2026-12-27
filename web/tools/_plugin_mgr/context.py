@@ -1,6 +1,8 @@
 """插件管理处理器共享的运行时上下文。"""
 
+import asyncio
 import os
+from weakref import WeakValueDictionary
 
 from aiohttp import web
 
@@ -8,6 +10,13 @@ from core.foundation.archives import is_within
 
 _app = None
 _base_dir = ''
+_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+
+
+def extension_lock(directory):
+    """同一个扩展的面板写操作串行，空闲后释放锁。"""
+    key = os.path.normcase(os.path.abspath(directory))
+    return _locks.setdefault(key, asyncio.Lock())
 
 
 def set_context(app_instance, base_dir: str) -> None:

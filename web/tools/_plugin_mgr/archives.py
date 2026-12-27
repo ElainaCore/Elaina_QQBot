@@ -9,16 +9,23 @@ import re
 import shutil
 import tempfile
 import zipfile
+from pathlib import Path
 from typing import cast
 
 from aiohttp import BodyPartReader, web
 
-from core.foundation.archives import is_within, safe_extractall, validate_archive
-from core.services.files import replace_directory
+from core.foundation.archives import is_within, safe_extractall
+from core.foundation.tasks import finish_in_thread
+from web.tools._common import create_temporary
 from web.tools._plugin_mgr import context
 
 MAX_SOURCE_UPLOAD = 2 * 1024 * 1024
 MAX_ARCHIVE_UPLOAD = 128 * 1024 * 1024
+
+
+class UploadTooLargeError(ValueError):
+    """上传内容超出容量限制。"""
+
 
 def _temporary_path(suffix: str) -> str:
     descriptor, path = tempfile.mkstemp(prefix='elaina-upload-', suffix=suffix)
@@ -32,17 +39,17 @@ def _append_bytes(path: str, content: bytes) -> None:
 
 
 async def _save_part(field: BodyPartReader, suffix: str, limit: int) -> tuple[str, int]:
-    path = await asyncio.to_thread(_temporary_path, suffix)
+    path = await create_temporary(_temporary_path, _remove_path, suffix)
     size = 0
     try:
         while chunk := await field.read_chunk(size=1024 * 1024):
             size += len(chunk)
             if size > limit:
-                raise ValueError(f'上传文件超过 {limit // 1024 // 1024} MB 限制')
-            await asyncio.to_thread(_append_bytes, path, chunk)
+                raise UploadTooLargeError(f'上传文件超过 {limit // 1024 // 1024} MB 限制')
+            await finish_in_thread(_append_bytes, path, chunk)
         return path, size
-    except Exception:
-        await asyncio.to_thread(_remove_path, path)
+    except (Exception, asyncio.CancelledError):
+        await finish_in_thread(_remove_path, path)
         raise
 
 
@@ -57,6 +64,7 @@ def _remove_path(path: str) -> None:
 
 
 def _install_source(upload_path: str, plugins_root: str, directory: str, filename: str) -> str:
+    plugins_root = os.path.realpath(plugins_root)
     target_dir = os.path.realpath(os.path.join(plugins_root, directory))
     if not is_within(plugins_root, target_dir):
         raise PermissionError('无效目录')
@@ -73,59 +81,58 @@ def _install_source(upload_path: str, plugins_root: str, directory: str, filenam
     return destination
 
 
-def _install_plugin_archive(upload_path: str, plugins_root: str, filename: str) -> str:
+def _extract_extension(upload_path: str, root: Path) -> Path:
+    """允许入口放在 ZIP 根目录或唯一的外层文件夹。只编译校验，不执行。"""
     if not zipfile.is_zipfile(upload_path):
         raise ValueError('无效的 zip 文件')
-    os.makedirs(plugins_root, exist_ok=True)
-    extraction_root = tempfile.mkdtemp(prefix='.plugin-upload-', dir=plugins_root)
+    with zipfile.ZipFile(upload_path) as archive:
+        safe_extractall(archive, str(root), max_size=512 * 1024 * 1024)
+    children = [p for p in root.iterdir() if p.name != '__MACOSX']
+    staged = children[0] if len(children) == 1 and children[0].is_dir() else root
+    entry = staged / 'main.py'
+    if not entry.is_file():
+        raise ValueError('压缩包中未找到 main.py')
     try:
-        with zipfile.ZipFile(upload_path) as archive:
-            validate_archive(archive, max_size=512 * 1024 * 1024)
-            names = [name.replace('\\', '/') for name in archive.namelist() if name.strip('/')]
-            if not names:
-                raise ValueError('zip 文件为空')
-            safe_extractall(archive, extraction_root, max_size=512 * 1024 * 1024)
-        top_dirs = {name.strip('/').split('/')[0] for name in names if '/' in name.strip('/')}
-        top_files = {name for name in names if '/' not in name.strip('/')}
-        if len(top_dirs) == 1 and not top_files:
-            source_name = next(iter(top_dirs))
-            staged = os.path.join(extraction_root, source_name)
-            plugin_name = _safe_component(source_name, 'plugin')
-        else:
-            plugin_name = _safe_component(os.path.splitext(filename)[0], 'plugin')
-            staged = extraction_root
-        target = os.path.join(plugins_root, plugin_name)
-        if not is_within(plugins_root, target):
-            raise ValueError('无效插件路径')
-        replace_directory(staged, target)
-        return plugin_name
-    finally:
-        shutil.rmtree(extraction_root, ignore_errors=True)
+        compile(entry.read_bytes(), str(entry), 'exec', dont_inherit=True)
+    except SyntaxError as error:
+        raise ValueError(f'main.py 第 {error.lineno} 行语法错误: {error.msg}') from error
+    return staged
 
 
-def _install_module_archive(upload_path: str, modules_root: str, module_name: str) -> None:
-    if not zipfile.is_zipfile(upload_path):
-        raise ValueError('无效的 zip 文件')
-    os.makedirs(modules_root, exist_ok=True)
-    extraction_root = tempfile.mkdtemp(prefix='.module-upload-', dir=modules_root)
+def _temporary_directory(directory: str) -> Path:
+    root = Path(directory).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    return Path(tempfile.mkdtemp(prefix='.upload-', dir=root))
+
+
+def _check_target(directory: Path, target: Path) -> None:
+    if not is_within(str(directory), str(target)) or target.is_symlink() or (target.exists() and not target.is_dir()):
+        raise ValueError('无效的扩展路径')
+
+
+async def _install_archive(upload_path, filename, *, module):
+    manager = context.get_mm() if module else context.get_pm()
+    if manager is None:
+        raise RuntimeError('扩展管理器尚未就绪')
+    base = context.modules_dir() if module else context.plugins_dir()
+    root = await create_temporary(_temporary_directory, shutil.rmtree, base)
+    directory = root.parent
     try:
-        with zipfile.ZipFile(upload_path) as archive:
-            validate_archive(archive, max_size=512 * 1024 * 1024)
-            names = [name.replace('\\', '/') for name in archive.namelist() if name.strip('/')]
-            if not any(name.endswith('.py') for name in names):
-                raise ValueError('zip 必须包含 .py 文件')
-            safe_extractall(archive, extraction_root, max_size=512 * 1024 * 1024)
-        top_dirs = {name.strip('/').split('/')[0] for name in names if '/' in name.strip('/')}
-        top_files = {name for name in names if '/' not in name.strip('/')}
-        staged = os.path.join(extraction_root, next(iter(top_dirs))) if len(top_dirs) == 1 and not top_files else extraction_root
-        if not os.path.isfile(os.path.join(staged, 'main.py')):
-            raise ValueError('解压后未找到 main.py')
-        target = os.path.join(modules_root, module_name)
-        if not is_within(modules_root, target):
-            raise ValueError('无效模块路径')
-        replace_directory(staged, target)
+        staged = await finish_in_thread(_extract_extension, upload_path, root)
+        name = Path(filename).stem.strip()
+        if not module:
+            name = _safe_component(staged.name if staged != root else name, 'plugin')
+        if not re.fullmatch(r'[\w.-]+', name) or name.startswith(('.', '_')):
+            raise ValueError('无效的扩展名称')
+        target = directory / name
+        async with context.extension_lock(target):
+            await asyncio.to_thread(_check_target, directory, target)
+            if manager is not (context.get_mm() if module else context.get_pm()):
+                raise RuntimeError('框架已重启，请重新上传')
+            reloaded = await manager.install(name, str(staged))
+        return name, reloaded
     finally:
-        shutil.rmtree(extraction_root, ignore_errors=True)
+        await finish_in_thread(shutil.rmtree, root, True)
 
 
 async def handle_upload_plugin(request: web.Request):
@@ -136,6 +143,8 @@ async def handle_upload_plugin(request: web.Request):
         async for raw_field in reader:
             field = cast(BodyPartReader, raw_field)
             if field.name == 'file':
+                if upload_path:
+                    raise ValueError('每次只能上传一个文件')
                 filename = os.path.basename((field.filename or '').replace('\\', '/'))
                 suffix = os.path.splitext(filename)[1].lower()
                 if suffix not in ('.py', '.zip'):
@@ -148,10 +157,10 @@ async def handle_upload_plugin(request: web.Request):
         if not upload_path or not filename:
             return web.json_response({'success': False, 'message': '没有文件'}, status=400)
 
-        plugins_root = os.path.realpath(context.plugins_dir())
+        plugins_root = context.plugins_dir()
         if filename.lower().endswith('.py'):
             try:
-                destination = await asyncio.to_thread(_install_source, upload_path, plugins_root, directory, filename)
+                destination = await finish_in_thread(_install_source, upload_path, plugins_root, directory, filename)
             except PermissionError as error:
                 return web.json_response({'success': False, 'message': str(error)}, status=403)
             upload_path = None
@@ -163,21 +172,24 @@ async def handle_upload_plugin(request: web.Request):
                 }
             )
 
-        plugin_name = await asyncio.to_thread(_install_plugin_archive, upload_path, plugins_root, filename)
+        plugin_name, reloaded = await _install_archive(upload_path, filename, module=False)
         return web.json_response(
             {
                 'success': True,
-                'message': f'插件 {plugin_name} 上传成功',
+                'message': f'插件 {plugin_name} 上传成功' + ('，已重载' if reloaded else ''),
+                'reloaded': reloaded,
                 'plugin_name': plugin_name,
             }
         )
-    except ValueError as error:
+    except UploadTooLargeError as error:
         return web.json_response({'success': False, 'message': str(error)}, status=413)
+    except (ValueError, zipfile.BadZipFile) as error:
+        return web.json_response({'success': False, 'message': str(error)}, status=400)
     except Exception as error:
         return web.json_response({'success': False, 'message': str(error)}, status=500)
     finally:
         if upload_path:
-            await asyncio.to_thread(_remove_path, upload_path)
+            await finish_in_thread(_remove_path, upload_path)
 
 
 async def handle_module_upload(request: web.Request):
@@ -192,22 +204,21 @@ async def handle_module_upload(request: web.Request):
     upload_path = ''
     try:
         upload_path, _ = await _save_part(field, '.zip', MAX_ARCHIVE_UPLOAD)
-        module_name = os.path.splitext(filename)[0].strip()
-        if not re.fullmatch(r'[A-Za-z0-9_.-]+', module_name):
-            return web.json_response({'success': False, 'message': '无效模块名'}, status=400)
-        modules_root = os.path.realpath(context.modules_dir())
-        await asyncio.to_thread(_install_module_archive, upload_path, modules_root, module_name)
+        module_name, reloaded = await _install_archive(upload_path, filename, module=True)
         return web.json_response(
             {
                 'success': True,
-                'message': f'模块 {module_name} 上传成功，重启后生效',
+                'message': f'模块 {module_name} 上传成功' + ('，已重载' if reloaded else '，可在面板启用'),
+                'reloaded': reloaded,
                 'module_name': module_name,
             }
         )
-    except ValueError as error:
+    except UploadTooLargeError as error:
         return web.json_response({'success': False, 'message': str(error)}, status=413)
+    except (ValueError, zipfile.BadZipFile) as error:
+        return web.json_response({'success': False, 'message': str(error)}, status=400)
     except Exception as error:
         return web.json_response({'success': False, 'message': str(error)}, status=500)
     finally:
         if upload_path:
-            await asyncio.to_thread(_remove_path, upload_path)
+            await finish_in_thread(_remove_path, upload_path)

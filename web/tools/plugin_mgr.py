@@ -1,27 +1,28 @@
 """插件 / 模块 / 配置文件 管理 (OneBot 适配)"""
 
-import ast
 import asyncio
 import contextlib
 import json
 import logging
 import os
 import shutil
-import tempfile
 from datetime import datetime
+from pathlib import Path
 
 from aiohttp import web
 
 from core.foundation.archives import is_within
-from core.services.files import ensure_dir, read_text, run_sync, write_text
-from web.protocol import json_body
+from core.foundation.atomic import atomic_write_text
+from core.foundation.python_source import read_dict_assignment, valid_extension_path
+from core.foundation.tasks import finish_in_thread
+from core.services.files import run_sync
+from web.protocol import api_response, json_body
 from web.tools import _common
 from web.tools._plugin_mgr import context as _context
 from web.tools._plugin_mgr.archives import handle_module_upload as handle_module_upload
 from web.tools._plugin_mgr.archives import handle_upload_plugin as handle_upload_plugin
 from web.tools._plugin_mgr.config_files import handle_read_config as handle_read_config
 from web.tools._plugin_mgr.config_files import handle_save_config as handle_save_config
-from web.tools._plugin_mgr.uninstall import handle_uninstall as handle_uninstall
 from web.tools._plugin_mgr.context import (
     detect_config_format,
     get_mm,
@@ -30,6 +31,7 @@ from web.tools._plugin_mgr.context import (
     plugins_dir,
     validate_path,
 )
+from web.tools._plugin_mgr.uninstall import handle_uninstall as handle_uninstall
 
 log = logging.getLogger('ElainaQQ.web.plugin_mgr')
 
@@ -62,13 +64,13 @@ def find_entry(plugin_dir):
     return p if os.path.isfile(p) else None
 
 
-def list_config_files(data_dir):
-    files = []
+def list_config_files(data_dir, *, names=None):
+    files: list[dict] = []
     if not os.path.isdir(data_dir):
         return files
-    for fname in sorted(os.listdir(data_dir)):
+    for fname in sorted(names if names is not None else os.listdir(data_dir)):
         fpath = os.path.join(data_dir, fname)
-        if os.path.isfile(fpath) and os.path.splitext(fname)[1].lower() in _CONFIG_EXTS:
+        if os.path.isfile(fpath) and os.path.splitext(fname)[1].lower() in _CONFIG_EXTS and is_within(data_dir, fpath):
             files.append(
                 {
                     'name': fname,
@@ -80,19 +82,50 @@ def list_config_files(data_dir):
     return files
 
 
+def _extension_configs(directory):
+    files = list_config_files(directory, names=('config.yaml',))
+    for child in ('config', 'data'):
+        path = os.path.join(directory, child)
+        if is_within(directory, path):
+            files.extend(list_config_files(path))
+    return files
+
+
+def _existing_path(path, root):
+    valid, target = validate_path(path, root)
+    return target if valid and os.path.isdir(target) else None
+
+
+def _read_source(path, root):
+    normalized = os.path.normpath(path)
+    valid, target = validate_path(normalized, root)
+    if not valid or not os.path.isfile(target):
+        return web.json_response({'success': False, 'message': '无效路径'}, status=403)
+    content = Path(target).read_text(encoding='utf-8')
+    return api_response({'success': True, 'content': content, 'path': normalized.replace('\\', '/'), 'filename': os.path.basename(normalized)})
+
+
 def _save_source(path: str, content: str) -> None:
     if os.path.exists(path):
         shutil.copy2(path, path + '.backup')
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    fd, temporary = tempfile.mkstemp(prefix='.plugin-', suffix='.tmp', dir=os.path.dirname(path))
-    try:
-        with os.fdopen(fd, 'w', encoding='utf-8') as file:
-            file.write(content)
-        os.replace(temporary, path)
-    except Exception:
-        with contextlib.suppress(OSError):
-            os.remove(temporary)
-        raise
+    atomic_write_text(Path(path), content)
+
+
+def _create_entry(root, target, *, folder=False):
+    if not is_within(root, target):
+        return '无效目录' if folder else '无效文件名', 403
+    if os.path.exists(target):
+        return '文件夹已存在' if folder else '文件已存在', 409
+    if folder:
+        os.makedirs(target, exist_ok=True)
+    else:
+        atomic_write_text(Path(target), _PLUGIN_TEMPLATE)
+    return None
+
+
+def _plugin_lock(path):
+    name = os.path.relpath(path, plugins_dir()).split(os.sep)[0]
+    return _context.extension_lock(os.path.join(plugins_dir(), name))
 
 
 def _visible_folders(root: str) -> list[dict[str, str]]:
@@ -109,18 +142,9 @@ def _visible_folders(root: str) -> list[dict[str, str]]:
 
 
 def _read_file_meta(py_path):
-    try:
-        with open(py_path, encoding='utf-8') as f:
-            tree = ast.parse(f.read())
-        for node in ast.iter_child_nodes(tree):
-            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name) and node.targets[0].id == '__plugin_meta__':
-                meta = ast.literal_eval(node.value)
-                if isinstance(meta, dict):
-                    allowed = {'name', 'version', 'author', 'description'}
-                    return {k: str(v) for k, v in meta.items() if k in allowed and v}
-    except Exception:
-        pass
-    return None
+    meta = read_dict_assignment(py_path, '__plugin_meta__')
+    allowed = {'name', 'version', 'author', 'description'}
+    return {key: str(value) for key, value in meta.items() if key in allowed and value}
 
 
 def _scan_py_files(dir_path, prefix='', read_meta=False):
@@ -147,19 +171,24 @@ def _scan_py_files(dir_path, prefix='', read_meta=False):
     return files
 
 
-def _scan_plugin_dirs():
-    pdir = plugins_dir()
-    dirs = []
-    if not os.path.isdir(pdir):
-        return dirs
+def _plugin_snapshot():
     pm = get_pm()
     plugin_info_map = pm.get_web_plugin_info() if pm else {}
     disabled_set = pm.get_disabled_plugins() if pm else set()
     bots_map = pm.get_plugin_bots() if pm and hasattr(pm, 'get_plugin_bots') else {}
+    return plugin_info_map, disabled_set, bots_map
+
+
+def _scan_plugin_dirs(snapshot=None):
+    pdir = plugins_dir()
+    dirs: list[dict] = []
+    if not os.path.isdir(pdir):
+        return dirs
+    plugin_info_map, disabled_set, bots_map = snapshot or _plugin_snapshot()
 
     for dir_name in sorted(os.listdir(pdir)):
         dir_path = os.path.join(pdir, dir_name)
-        if not os.path.isdir(dir_path) or dir_name.startswith(('.', '__', '_')):
+        if not valid_extension_path(pdir, dir_name) or not os.path.isdir(dir_path):
             continue
         is_system = dir_name == 'system'
         pinfo = plugin_info_map.get(dir_name, {})
@@ -180,7 +209,7 @@ def _scan_plugin_dirs():
                 f['enabled'] = False
             f['allowed_bots'] = bots_map.get(f'{dir_name}/{stem}', [])
 
-        loaded = dir_name in (pm.plugins if pm else {})
+        loaded = dir_name in plugin_info_map
         dirs.append(
             {
                 'directory': dir_name,
@@ -198,12 +227,12 @@ def _scan_plugin_dirs():
 
 
 async def handle_scan_plugins(request: web.Request):
-    plugins = await asyncio.to_thread(_scan_plugin_dirs)
+    plugins = await asyncio.to_thread(_scan_plugin_dirs, _plugin_snapshot())
     return web.json_response({'success': True, 'plugins': plugins})
 
 
 async def handle_scan_plugin_dirs(request: web.Request):
-    directories = await asyncio.to_thread(_scan_plugin_dirs)
+    directories = await asyncio.to_thread(_scan_plugin_dirs, _plugin_snapshot())
     return web.json_response({'success': True, 'dirs': directories})
 
 
@@ -215,28 +244,32 @@ async def handle_toggle_plugin(request: web.Request):
     name = body.get('name', '')
     file = body.get('file', '')
     action = body.get('action', '')
-    if not name or action not in ('enable', 'disable'):
+    if not isinstance(file, str) or action not in ('enable', 'disable') or not await run_sync(valid_extension_path, plugins_dir(), name):
         return web.json_response({'success': False, 'message': '参数不完整'}, status=400)
-    valid, plugin_dir = validate_path(name, plugins_dir())
-    if not valid or not os.path.isdir(plugin_dir):
+    plugin_dir = await run_sync(_existing_path, name, plugins_dir())
+    if not plugin_dir:
         return web.json_response({'success': False, 'message': f'插件目录不存在: {name}'}, status=404)
     pm = get_pm()
     if not pm:
         return web.json_response({'success': False, 'message': '插件管理器未初始化'}, status=503)
 
-    key = f'{name}/{file}' if file else name
+    stem = file.removesuffix('.py')
+    is_entry = not stem or stem in ('main', name)
+    key = name if is_entry else f'{name}/{stem}'
     try:
-        await (pm.enable_plugin if action == 'enable' else pm.disable_plugin)(key)
-        # 入口文件/目录级: 需加载/卸载整个插件; 子文件: 重载目录即可
-        is_entry = not file or file == 'main' or file == name
-        if is_entry:
-            if action == 'enable' and name not in pm.plugins:
-                await pm.reload(name)
-            elif action == 'disable' and name in pm.plugins:
-                await pm.unload(name)
-        else:
-            if name in pm.plugins:
-                await pm.reload(name)
+        async with _context.extension_lock(plugin_dir):
+            was_disabled = pm.is_disabled(key)
+            await (pm.enable_plugin if action == 'enable' else pm.disable_plugin)(key)
+            if is_entry:
+                if action == 'enable' and name not in pm.plugins:
+                    try:
+                        await pm.reload(name)
+                    except (Exception, asyncio.CancelledError):
+                        if was_disabled:
+                            await pm.disable_plugin(key)
+                        raise
+                elif action == 'disable' and name in pm.plugins:
+                    await pm.unload(name)
         label = '已启用' if action == 'enable' else '已禁用'
         return web.json_response({'success': True, 'message': f'{key} {label}', 'plugin_name': name})
     except Exception as e:
@@ -249,14 +282,15 @@ async def handle_reload_plugin(request: web.Request):
     name = body.get('name', '')
     if not name:
         return web.json_response({'success': False, 'message': '缺少插件名'}, status=400)
-    valid, plugin_dir = validate_path(name, plugins_dir())
-    if not valid or not os.path.isdir(plugin_dir):
+    plugin_dir = await run_sync(_existing_path, name, plugins_dir())
+    if not plugin_dir:
         return web.json_response({'success': False, 'message': '无效插件名'}, status=403)
     pm = get_pm()
     if not pm:
         return web.json_response({'success': False, 'message': '插件管理器未初始化'}, status=503)
     try:
-        result = await pm.reload(name)
+        async with _context.extension_lock(plugin_dir):
+            result = await pm.reload(name)
         if result:
             info = pm.plugins.get(name)
             count = len(info.handlers) if info else 0
@@ -271,28 +305,27 @@ async def handle_reload_plugin(request: web.Request):
 
 async def handle_read_plugin(request: web.Request):
     body = await json_body(request)
-    plugin_path = os.path.normpath(body.get('path', ''))
+    plugin_path = body.get('path', '')
     if not plugin_path:
         return web.json_response({'success': False, 'message': '缺少路径'}, status=400)
-    valid, abs_path = validate_path(plugin_path, plugins_dir())
-    if not valid or not os.path.isfile(abs_path):
-        return web.json_response({'success': False, 'message': '无效路径'}, status=403)
-    content = await read_text(abs_path)
-    return web.json_response({'success': True, 'content': content, 'path': plugin_path.replace('\\', '/'), 'filename': os.path.basename(plugin_path)})
+    return await run_sync(_read_source, plugin_path, plugins_dir())
 
 
 async def handle_save_plugin(request: web.Request):
     body = await json_body(request)
-    plugin_path = os.path.normpath(body.get('path', ''))
+    plugin_path = body.get('path', '')
     content = body.get('content')
     if not plugin_path or not isinstance(content, str):
         return web.json_response({'success': False, 'message': '缺少参数'}, status=400)
     if not plugin_path.lower().endswith('.py') or len(content.encode('utf-8')) > 2 * 1024 * 1024:
         return web.json_response({'success': False, 'message': '仅允许保存不超过 2 MB 的 Python 源码'}, status=400)
-    valid, abs_path = validate_path(plugin_path, plugins_dir())
+    valid, abs_path = await run_sync(validate_path, plugin_path, plugins_dir())
     if not valid:
         return web.json_response({'success': False, 'message': '无效路径'}, status=403)
-    await run_sync(_save_source, abs_path, content)
+    async with _plugin_lock(abs_path):
+        if not await run_sync(is_within, plugins_dir(), abs_path):
+            return web.json_response({'success': False, 'message': '无效路径'}, status=403)
+        await finish_in_thread(_save_source, abs_path, content)
     return web.json_response({'success': True, 'message': '插件已保存'})
 
 
@@ -306,14 +339,13 @@ async def handle_create_plugin(request: web.Request):
         filename += '.py'
     pdir = plugins_dir()
     target_dir = os.path.join(pdir, directory)
-    if not is_within(pdir, target_dir):
+    if not await run_sync(is_within, pdir, target_dir):
         return web.json_response({'success': False, 'message': '无效目录'}, status=403)
     plugin_path = os.path.join(target_dir, filename)
-    if not is_within(pdir, plugin_path):
-        return web.json_response({'success': False, 'message': '无效文件名'}, status=403)
-    if os.path.exists(plugin_path):
-        return web.json_response({'success': False, 'message': '文件已存在'}, status=409)
-    await write_text(plugin_path, _PLUGIN_TEMPLATE)
+    async with _plugin_lock(target_dir):
+        failure = await finish_in_thread(_create_entry, pdir, plugin_path)
+    if failure:
+        return web.json_response({'success': False, 'message': failure[0]}, status=failure[1])
     return web.json_response({'success': True, 'message': '插件已创建', 'path': plugin_path.replace('\\', '/')})
 
 
@@ -325,11 +357,12 @@ async def handle_create_folder(request: web.Request):
         return web.json_response({'success': False, 'message': '缺少文件夹名'}, status=400)
     pdir = plugins_dir()
     target = os.path.join(pdir, parent_dir, folder_name) if parent_dir else os.path.join(pdir, folder_name)
-    if not is_within(pdir, target):
+    if not await run_sync(is_within, pdir, target):
         return web.json_response({'success': False, 'message': '无效目录'}, status=403)
-    if os.path.exists(target):
-        return web.json_response({'success': False, 'message': '文件夹已存在'}, status=409)
-    await ensure_dir(target)
+    async with _plugin_lock(target):
+        failure = await finish_in_thread(_create_entry, pdir, target, folder=True)
+    if failure:
+        return web.json_response({'success': False, 'message': failure[0]}, status=failure[1])
     return web.json_response({'success': True, 'message': '文件夹已创建'})
 
 
@@ -373,49 +406,40 @@ async def handle_plugin_config_files(request: web.Request):
     plugin_name = body.get('name', '')
     if not plugin_name:
         return web.json_response({'success': False, 'message': '缺少插件名'}, status=400)
-    valid, plugin_dir = validate_path(plugin_name, plugins_dir())
-    if not valid or not os.path.isdir(plugin_dir):
+    plugin_dir = await run_sync(_existing_path, plugin_name, plugins_dir())
+    if not plugin_dir:
         return web.json_response({'success': False, 'message': '无效插件名'}, status=403)
-    files = await run_sync(list_config_files, os.path.join(plugin_dir, 'data'))
+    files = await run_sync(_extension_configs, plugin_dir)
     return web.json_response({'success': True, 'config_files': files})
 
 
 # ════════════════ 模块管理 ════════════════
 
 
-def _read_module_meta(entry_path):
-    try:
-        with open(entry_path, encoding='utf-8') as f:
-            tree = ast.parse(f.read())
-        for node in ast.iter_child_nodes(tree):
-            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name) and node.targets[0].id == '__module_meta__':
-                return ast.literal_eval(node.value)
-    except Exception:
-        pass
-    return {}
-
-
-def _scan_modules():
+def _scan_modules(runtime=None):
     mdir = modules_dir()
-    result = []
+    result: list[dict] = []
     if not os.path.isdir(mdir):
         return result
-    mm = get_mm()
-    runtime = {m['name']: m for m in mm.list_modules()} if mm else {}
-    persist_map = {}
+    if runtime is None:
+        mm = get_mm()
+        runtime = {m['name']: m for m in mm.list_modules()} if mm else {}
+    persist_map: dict[str, bool] = {}
     enabled_file = os.path.join(mdir, 'modules_enabled.json')
     if os.path.isfile(enabled_file):
         with contextlib.suppress(Exception), open(enabled_file, encoding='utf-8') as f:
-            persist_map = json.load(f) or {}
+            loaded = json.load(f)
+            if isinstance(loaded, dict):
+                persist_map = loaded
 
     for name in sorted(os.listdir(mdir)):
         mod_dir = os.path.join(mdir, name)
-        if not os.path.isdir(mod_dir) or name.startswith('_'):
+        if not valid_extension_path(mdir, name) or not os.path.isdir(mod_dir):
             continue
         entry = os.path.join(mod_dir, 'main.py')
         if not os.path.isfile(entry):
             continue
-        meta = _read_module_meta(entry)
+        meta = read_dict_assignment(entry, '__module_meta__')
         rt = runtime.get(name, {})
         result.append(
             {
@@ -428,14 +452,16 @@ def _scan_modules():
                 'persist_enabled': rt.get('persist_enabled', persist_map.get(name, False)),
                 'error': rt.get('error'),
                 'last_modified': datetime.fromtimestamp(os.path.getmtime(entry)).strftime('%Y-%m-%d %H:%M:%S'),
-                'config_files': list_config_files(os.path.join(mod_dir, 'data')),
+                'config_files': _extension_configs(mod_dir),
             }
         )
     return result
 
 
 async def handle_scan_modules(request: web.Request):
-    modules = await asyncio.to_thread(_scan_modules)
+    mm = get_mm()
+    runtime = {m['name']: m for m in mm.list_modules()} if mm else {}
+    modules = await asyncio.to_thread(_scan_modules, runtime)
     return web.json_response({'success': True, 'modules': modules})
 
 
@@ -443,19 +469,21 @@ async def handle_module_toggle(request: web.Request):
     body = await json_body(request)
     name = body.get('name', '')
     action = body.get('action', '')
-    if not name or action not in ('enable', 'disable'):
+    if action not in ('enable', 'disable') or not await run_sync(valid_extension_path, modules_dir(), name):
         return web.json_response({'success': False, 'message': '参数错误'}, status=400)
     mm = get_mm()
-    if not mm:
-        return web.json_response({'success': False, 'message': '模块管理器未初始化'}, status=503)
+    if not mm or mm.closing:
+        return web.json_response({'success': False, 'message': '模块管理器未就绪或正在关闭'}, status=503)
     try:
-        if action == 'enable':
-            ok = await mm.enable(name)
-        else:
-            ok = await mm.disable(name)
-            if not ok:
-                await mm.set_module_enabled_persist(name, False)
-                return web.json_response({'success': True, 'message': f'模块 {name} 已关闭'})
+        async with _context.extension_lock(os.path.join(modules_dir(), name)):
+            if mm is not get_mm() or mm.closing:
+                return web.json_response({'success': False, 'message': '框架正在关闭'}, status=503)
+            if action == 'enable':
+                if not await mm.discover_module(name):
+                    return web.json_response({'success': False, 'message': '未找到模块入口'}, status=404)
+                ok = await mm.enable(name)
+            else:
+                ok = await mm.disable(name)
         if ok:
             verb = '开启' if action == 'enable' else '关闭'
             return web.json_response({'success': True, 'message': f'模块 {name} 已{verb}'})

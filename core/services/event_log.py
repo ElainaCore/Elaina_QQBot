@@ -9,6 +9,7 @@ from collections.abc import Callable
 from typing import Any
 
 from core.foundation.logging import SYSTEM, get_logger
+from core.protocols.onebot.contract import event_conversation
 from core.protocols.onebot.event import MessageEvent, MetaEvent, NoticeEvent, RequestEvent
 from core.protocols.onebot.event_labels import event_label
 from core.protocols.onebot.protocol import action_succeeded
@@ -90,12 +91,12 @@ class EventLogRecorder:
         self._storage = storage
         self._web_callback = web_callback
         self._recent_limit = max(1, recent_message_limit)
-        self._recent_messages: OrderedDict[tuple[str, str], None] = OrderedDict()
+        self._recent_messages: OrderedDict[tuple[str, ...], None] = OrderedDict()
 
-    def _remember_message(self, bot_qq: str, message_id: str) -> bool:
-        if not message_id:
+    def _remember_message(self, bot_qq: str, scene: str, target: str, message_id: str) -> bool:
+        if not message_id or message_id == '0':
             return True
-        key = (bot_qq, message_id)
+        key = (bot_qq, scene, target, message_id)
         if key in self._recent_messages:
             self._recent_messages.move_to_end(key)
             return False
@@ -133,7 +134,9 @@ class EventLogRecorder:
         if not isinstance(result_data, dict):
             result_data = {}
         message_id = str(result_data.get('message_id') or '')
-        if not self._remember_message(bot_qq, message_id):
+        if message_id == '0':
+            message_id = ''
+        if not self._remember_message(bot_qq, message_type, target_id, message_id):
             return True
 
         group_id = target_id if message_type == 'group' else ''
@@ -197,12 +200,13 @@ class EventLogRecorder:
         if is_channel_message(event):
             return
         is_sent = bool(getattr(event, 'is_sent', False))
-        if is_sent and not self._remember_message(str(event.self_id or ''), str(event.message_id or '')):
+        scene, target_id = event_conversation(event)
+        message_id = str(event.message_id or '')
+        if is_sent and not self._remember_message(event.self_id, scene, target_id, message_id):
             return
 
         msg_type = '群聊' if event.is_group else '私聊'
         sender = event.sender_card or event.sender_nickname or str(event.user_id)
-        target_id = str(event.raw_data.get('target_id') or event.user_id)
         location = f'群({event.group_id})' if event.is_group else f'私聊({target_id})'
         content = format_message_content(event.message)
         display = content[:100] + '...' if len(content) > 100 else content
@@ -216,7 +220,7 @@ class EventLogRecorder:
         if isinstance(event.sender, dict):
             nickname = event.sender.get('card') or event.sender.get('nickname') or ''
         user_id = target_id if is_sent and event.is_private else str(event.user_id)
-        group_id = str(event.group_id or '')
+        group_id = target_id if event.is_group else ''
         direction = 'send' if is_sent else 'receive'
 
         self._push_web(
@@ -226,7 +230,7 @@ class EventLogRecorder:
                 'content': content,
                 'user_id': user_id,
                 'group_id': group_id,
-                'message_id': str(event.message_id),
+                'message_id': message_id,
                 'message_type': event.message_type,
                 'sender': sender,
                 'sender_name': sender,
@@ -244,7 +248,7 @@ class EventLogRecorder:
                 'source': bot_qq,
                 'user_id': user_id,
                 'group_id': group_id,
-                'message_id': str(event.message_id),
+                'message_id': message_id,
                 'message_type': event.message_type,
                 'raw_data': raw_json,
                 'extra': json.dumps({'nickname': nickname, 'direction': direction}, ensure_ascii=False),
@@ -300,10 +304,7 @@ class EventLogRecorder:
         )
         if isinstance(event, NoticeEvent) and event.notice_type in ('group_recall', 'friend_recall'):
             recalled_mid = str(event.raw_data.get('message_id', '') or '')
-            if recalled_mid:
-                await self._storage.execute(
-                    'message',
-                    "UPDATE log SET extra = 'recalled' WHERE message_id = ?",
-                    (recalled_mid,),
-                    bot_qq=bot_qq,
+            if recalled_mid and recalled_mid != '0':
+                await self._storage.mark_recalled(
+                    bot_qq, recalled_mid, group_id=group_id, user_id=user_id,
                 )

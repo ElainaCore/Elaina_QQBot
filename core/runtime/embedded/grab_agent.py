@@ -6,11 +6,15 @@ import ctypes
 import ctypes.wintypes as wt
 import json
 import logging
+import sys
 import threading
 import time
 from pathlib import Path
 
 log = logging.getLogger('ElainaQQ.grab_agent')
+
+if sys.platform != 'win32':
+    raise ImportError('该原生组件仅支持 Windows')
 
 _kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
 _kernel32.CreateFileW.restype = wt.HANDLE
