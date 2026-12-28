@@ -421,11 +421,15 @@ def _directory_chats(chat_type: str, directory: dict[str, dict], stats: dict[str
 
 
 async def _fetch_chats(chat_type, bot_qq=''):
-    """读取 QQ 原生最近会话，并用好友/群目录补全真实名称。"""
+    """按配置读取 QQ 原生最近会话，并用好友/群目录补全真实名称。"""
     bot_qq = str(bot_qq or _primary_id())
     api = _api()
 
     async def get_recent():
+        from core.foundation.config import cfg
+
+        if not cfg.get('settings', 'web.get_recent_contact_enabled', True):
+            return None
         try:
             return await api.get_recent_contact(count=100, self_id=bot_qq)
         except Exception:
