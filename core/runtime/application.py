@@ -637,6 +637,7 @@ class Application:
             'server.port': snapshot('server.port', 5201),
             'web.framework_name': snapshot('web.framework_name', PRODUCT_NAME),
             'web.favicon_url': snapshot('web.favicon_url', ''),
+            'web.get_recent_contact_enabled': snapshot('web.get_recent_contact_enabled', True),
             'logging.dir': snapshot('logging.dir', 'log'),
             'logging.wal_mode': snapshot('logging.wal_mode', True),
             'embedded_qq.enabled': snapshot('embedded_qq.enabled', True),

@@ -36,6 +36,7 @@ def _public_settings(parsed: dict) -> dict:
     web_settings = result.get('web')
     if isinstance(web_settings, dict):
         web_settings.pop('admin_password', None)
+        web_settings.setdefault('get_recent_contact_enabled', True)
     if isinstance(result.get('qlinux'), dict):
         result['qlinux'].pop('sign_server', None)
     # 可视化面板的布尔开关用 !!value 渲染；键缺失会显示为关，
@@ -57,7 +58,7 @@ def _set_path(target: dict, path: str, value):
         target[section] = {}
     allowed = {
         'server': {'host', 'port'},
-        'web': {'trust_forwarded_headers', 'trusted_proxies', 'framework_name', 'favicon_url'},
+        'web': {'trust_forwarded_headers', 'trusted_proxies', 'framework_name', 'favicon_url', 'get_recent_contact_enabled'},
         'owner': {'ids'},
         'qlinux': {'enabled', 'sign_server', 'sign_health_path', 'resume_on_disconnect'},
         'embedded_qq': {'enabled', 'bridge_port_start', 'command', 'qq_path', 'linux_runtime', 'windows_hook_launch', 'packet_backend', 'packet_verbose', 'packet_o3_hook', 'data_dir', 'headless', 'single_process', 'rss_target_mb', 'swap_reclaim', 'self_message_enabled'},
@@ -73,6 +74,7 @@ def _set_path(target: dict, path: str, value):
 
     boolean_fields = {
         ('web', 'trust_forwarded_headers'),
+        ('web', 'get_recent_contact_enabled'),
         ('embedded_qq', 'enabled'),
         ('qlinux', 'enabled'),
         ('qlinux', 'resume_on_disconnect'),

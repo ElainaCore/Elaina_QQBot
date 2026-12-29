@@ -49,6 +49,9 @@ def _validate_config(name: str, data: dict) -> None:
     runtime = (data.get('embedded_qq') or {}).get('linux_runtime', 'auto')
     if runtime not in ('auto', 'builtin', 'node', 'electron'):
         raise ValueError('embedded_qq.linux_runtime 仅支持 auto、builtin、node 或 electron')
+    recent_contact_enabled = (data.get('web') or {}).get('get_recent_contact_enabled')
+    if recent_contact_enabled is not None and not isinstance(recent_contact_enabled, bool):
+        raise ValueError('web.get_recent_contact_enabled 必须是布尔值')
     for section, field in (
         ('events', 'max_concurrency'), ('events', 'max_pending'), ('events', 'max_pending_per_session'),
         ('events', 'max_pending_bytes'), ('logging', 'max_queue_bytes'),

@@ -11,6 +11,7 @@ web:
   trust_forwarded_headers: false           # 是否信任 X-Forwarded-For/X-Real-IP (仅在可信反向代理后开启, 直连开启会导致封禁被伪造头绕过)
   framework_name: "ElainaQQ"              # 产品名称
   favicon_url: ""                          # 网页图标 URL
+  get_recent_contact_enabled: true         # 聊天列表是否调用 get_recent_contact；协议端不支持该接口时关闭
 
 # 主人配置
 owner:
